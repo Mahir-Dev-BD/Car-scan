@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="96" fill="#0F172A" />
+  <rect x="44" y="44" width="424" height="424" rx="72" stroke="#1E293B" stroke-width="8" />
+  <!-- Stylized OBD-II Trapezoid Connector Frame -->
+  <path
+    d="M116 168C116 154.745 126.745 144 140 144H372C385.255 144 396 154.745 396 168L374 344C372.4 356.8 361.5 368 348.6 368H163.4C150.5 368 139.6 356.8 138 344L116 168Z"
+    stroke="#2563EB"
+    stroke-width="20"
+    stroke-linejoin="round"
+  />
+  <!-- Diagnostic Signal Waveform -->
+  <path
+    d="M162 256H204L228 202L262 308L292 232L314 256H350"
+    stroke="#F8FAFC"
+    stroke-width="20"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Corner Pin Accents -->
+  <circle cx="176" cy="188" r="10" fill="#60A5FA" />
+  <circle cx="336" cy="188" r="10" fill="#60A5FA" />
+</svg>

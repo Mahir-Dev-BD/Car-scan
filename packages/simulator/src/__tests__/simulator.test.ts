@@ -1,0 +1,166 @@
+import { describe, expect, it } from 'vitest';
+import { AdapterError } from '@kurumadiag/adapter-interface';
+import {
+  decodeMode09VinResponse,
+  decodePidResponse,
+  parseDtcResponse,
+} from '@kurumadiag/diagnostic-core';
+import { SIMULATED_JAPANESE_VEHICLES } from '@kurumadiag/vehicle-data';
+import { SimulatedObdAdapter } from '@kurumadiag/simulator';
+
+describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
+  const corolla = SIMULATED_JAPANESE_VEHICLES[0]; // BD import JDM frame NZE161-1048219
+  const camry = SIMULATED_JAPANESE_VEHICLES[1]; // Global standard VIN JTNBF4HK1L3091842
+  const swift = SIMULATED_JAPANESE_VEHICLES[7]; // JDM compact, Mode 09 unsupported
+
+  it('rejects requests when disconnected and handles connect/disconnect lifecycle', async () => {
+    const adapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      latencyMs: 5,
+    });
+
+    expect(adapter.getStatus()).toBe('disconnected');
+    await expect(
+      adapter.sendRequest({ mode: '01', pid: '0C', rawCommand: '01 0C' })
+    ).rejects.toThrow(AdapterError);
+
+    const states: string[] = [];
+    const unsubscribe = adapter.onStatusChange((s) => states.push(s));
+
+    await adapter.connect();
+    expect(adapter.getStatus()).toBe('connected');
+    expect(states).toEqual(['connecting', 'connected']);
+
+    await adapter.disconnect();
+    expect(adapter.getStatus()).toBe('disconnected');
+    unsubscribe();
+  });
+
+  it('returns raw hex frames that decode cleanly via diagnostic-core including PID 01 and zero-DTC padding', async () => {
+    const adapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      scenario: 'misfire_lean_fault',
+      latencyMs: 5,
+    });
+    await adapter.connect();
+
+    // PID 01 monitor status reflects stored P0301 (MIL ON, 1 stored DTC)
+    const pid01Res = await adapter.sendRequest({
+      mode: '01',
+      pid: '01',
+      rawCommand: '01 01',
+    });
+    const decoded01 = decodePidResponse('01', pid01Res.rawHex);
+    expect(decoded01.quality).toBe('valid');
+    expect(decoded01.monitorStatus?.milOn).toBe(true);
+    expect(decoded01.monitorStatus?.dtcCount).toBe(1);
+    expect(decoded01.monitorStatus?.ignitionType).toBe('spark');
+
+    const rpmRes = await adapter.sendRequest({
+      mode: '01',
+      pid: '0C',
+      rawCommand: '01 0C',
+    });
+    expect(rpmRes.status).toBe('ok');
+    expect(rpmRes.rawHex).toMatch(/^41 0C [0-9A-F]{2} [0-9A-F]{2}$/);
+
+    const decodedRpm = decodePidResponse('0C', rpmRes.rawHex);
+    expect(decodedRpm.quality).toBe('valid');
+    expect(decodedRpm.value).toBeGreaterThan(500);
+
+    // Unsupported PID 0B on Corolla 1NZ-FE fixture returns 7F 01 12
+    const mapRes = await adapter.sendRequest({
+      mode: '01',
+      pid: '0B',
+      rawCommand: '01 0B',
+    });
+    expect(mapRes.rawHex).toBe('7F 01 12');
+    const decodedMap = decodePidResponse('0B', mapRes.rawHex);
+    expect(decodedMap.quality).toBe('unsupported');
+    expect(decodedMap.value).toBeNull();
+
+    // Stored DTC P0301
+    const dtcRes = await adapter.sendRequest({
+      mode: '03',
+      rawCommand: '03',
+    });
+    const parsedDtcs = parseDtcResponse('03', dtcRes.rawHex);
+    expect(parsedDtcs.quality).toBe('valid');
+    expect(parsedDtcs.dtcs.map((d) => d.code)).toContain('P0301');
+
+    // Mode 04 simulated clear clears active stored/pending simulated DTCs and returns valid even-length zero padding
+    const clearRes = await adapter.sendRequest({ mode: '04', rawCommand: '04' });
+    expect(clearRes.rawHex).toBe('44');
+    const afterClear = await adapter.sendRequest({ mode: '03', rawCommand: '03' });
+    expect(afterClear.rawHex).toBe('43 00 00 00');
+    const parsedAfterClear = parseDtcResponse('03', afterClear.rawHex);
+    expect(parsedAfterClear.quality).toBe('valid');
+    expect(parsedAfterClear.dtcs).toEqual([]);
+
+    // PID 01 after Mode 04 clear should report MIL OFF and 0 stored DTCs
+    const pid01After = await adapter.sendRequest({ mode: '01', pid: '01', rawCommand: '01 01' });
+    const decoded01After = decodePidResponse('01', pid01After.rawHex);
+    expect(decoded01After.monitorStatus?.milOn).toBe(false);
+    expect(decoded01After.monitorStatus?.dtcCount).toBe(0);
+  });
+
+  it('distinguishes standard VINs, Japanese frame numbers, and unsupported Mode 09 responses', async () => {
+    const adapter = new SimulatedObdAdapter({
+      vehicleProfile: camry,
+      latencyMs: 5,
+    });
+    await adapter.connect();
+
+    const camry09 = await adapter.sendRequest({ mode: '09', pid: '02', rawCommand: '09 02' });
+    const camryDecoded = decodeMode09VinResponse(camry09.rawHex);
+    expect(camryDecoded.identifierStatus).toBe('valid_standard_vin');
+    expect(camryDecoded.standardVin).toBe('JTNBF4HK1L3091842');
+
+    adapter.setVehicleProfile(corolla);
+    const corolla09 = await adapter.sendRequest({ mode: '09', pid: '02', rawCommand: '09 02' });
+    const corollaDecoded = decodeMode09VinResponse(corolla09.rawHex);
+    expect(corollaDecoded.identifierStatus).toBe('non_standard_identifier');
+    expect(corollaDecoded.standardVin).toBeNull();
+    expect(corollaDecoded.ecuReportedIdentifier).toBe('NZE161-1048219');
+
+    adapter.setVehicleProfile(swift);
+    const swift09 = await adapter.sendRequest({ mode: '09', pid: '02', rawCommand: '09 02' });
+    expect(swift09.rawHex).toBe('7F 09 11');
+    const swiftDecoded = decodeMode09VinResponse(swift09.rawHex);
+    expect(swiftDecoded.identifierStatus).toBe('unsupported');
+    expect(swiftDecoded.standardVin).toBeNull();
+  });
+
+  it('simulates timeouts, malformed responses, and connection failures', async () => {
+    const adapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      latencyMs: 5,
+      faultInjection: { forceConnectionFailure: true },
+    });
+
+    await expect(adapter.connect()).rejects.toThrow(/connection failure/i);
+    expect(adapter.getStatus()).toBe('error');
+
+    adapter.setFaultInjection({ forceConnectionFailure: false, injectTimeout: true });
+    await adapter.connect();
+    const timeoutRes = await adapter.sendRequest({
+      mode: '01',
+      pid: '0C',
+      rawCommand: '01 0C',
+      timeoutMs: 100,
+    });
+    expect(timeoutRes.status).toBe('timeout');
+    expect(timeoutRes.errorCode).toBe('TIMEOUT');
+
+    adapter.setFaultInjection({ injectTimeout: false, injectMalformedFrame: true });
+    const badRes = await adapter.sendRequest({
+      mode: '01',
+      pid: '0C',
+      rawCommand: '01 0C',
+    });
+    expect(badRes.status).toBe('malformed');
+    const decodedBad = decodePidResponse('0C', badRes.rawHex);
+    expect(decodedBad.quality).toBe('malformed');
+    expect(decodedBad.value).toBeNull();
+  });
+});

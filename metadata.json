@@ -1,0 +1,6 @@
+{
+  "name": "KurumaDiag",
+  "description": "Simulated Japanese Automotive OBD-II Diagnostic Platform — Milestone 1 PWA with raw-hex decoding, offline session history, and multi-market vehicle profiles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

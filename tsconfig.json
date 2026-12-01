@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "experimentalDecorators": true,
+    "useDefineForClassFields": false,
+    "module": "ESNext",
+    "types": ["vite/client", "vite-plugin-pwa/client", "node"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "allowJs": true,
+    "jsx": "react-jsx",
+    "paths": {
+      "@/*": ["./*"],
+      "@kurumadiag/diagnostic-core": ["./packages/diagnostic-core/src/index.ts"],
+      "@kurumadiag/vehicle-data": ["./packages/vehicle-data/src/index.ts"],
+      "@kurumadiag/adapter-interface": ["./packages/adapter-interface/src/index.ts"],
+      "@kurumadiag/simulator": ["./packages/simulator/src/index.ts"]
+    },
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "exclude": ["dist", "backend"]
+}

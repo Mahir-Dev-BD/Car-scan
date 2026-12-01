@@ -1,0 +1,346 @@
+import { describe, expect, it } from 'vitest';
+import {
+  decodeDtcPair,
+  decodeMode09VinResponse,
+  decodePid01DataBytes,
+  decodePidResponse,
+  decodeSupportedPidsBitmask,
+  parseDtcResponse,
+  parseFreezeFrameEntries,
+} from '@kurumadiag/diagnostic-core';
+
+describe('OBD-II PID decoding', () => {
+  it('decodes Engine RPM (PID 0C): ((A * 256) + B) / 4', () => {
+    const reading = decodePidResponse('0C', '41 0C 1A F8');
+    expect(reading.quality).toBe('valid');
+    expect(reading.supportStatus).toBe('supported');
+    expect(reading.value).toBe(((0x1a * 256) + 0xf8) / 4); // 1726 rpm
+    expect(reading.unit).toBe('rpm');
+    expect(reading.rawBytes).toEqual([0x41, 0x0c, 0x1a, 0xf8]);
+    expect(reading.timestamp).toBeTruthy();
+  });
+
+  it('decodes Vehicle Speed (PID 0D): A km/h', () => {
+    const reading = decodePidResponse('0D', '41 0D 52');
+    expect(reading.quality).toBe('valid');
+    expect(reading.value).toBe(82);
+    expect(reading.unit).toBe('km/h');
+  });
+
+  it('decodes Engine Coolant Temperature (PID 05): A - 40 °C', () => {
+    const reading = decodePidResponse('05', '41 05 80');
+    expect(reading.quality).toBe('valid');
+    expect(reading.value).toBe(88);
+    expect(reading.unit).toBe('°C');
+  });
+
+  it('decodes Throttle Position (PID 11): (A * 100) / 255 %', () => {
+    const reading = decodePidResponse('11', '41 11 80');
+    expect(reading.quality).toBe('valid');
+    expect(reading.value).toBe(Number(((128 * 100) / 255).toFixed(1)));
+    expect(reading.unit).toBe('%');
+  });
+
+  it('decodes Intake Air Temperature (PID 0F): A - 40 °C', () => {
+    const reading = decodePidResponse('0F', '41 0F 48');
+    expect(reading.quality).toBe('valid');
+    expect(reading.value).toBe(32);
+    expect(reading.unit).toBe('°C');
+  });
+
+  it('decodes Calculated Engine Load (PID 04): (A * 100) / 255 %', () => {
+    const reading = decodePidResponse('04', '41 04 66');
+    expect(reading.quality).toBe('valid');
+    expect(reading.value).toBe(Number(((102 * 100) / 255).toFixed(1)));
+    expect(reading.unit).toBe('%');
+  });
+
+  it('decodes supported PID bitmask (41 00)', () => {
+    const supported = decodeSupportedPidsBitmask('41 00 BE 1F A8 13');
+    expect(supported).toContain('01');
+    expect(supported).toContain('04');
+    expect(supported).toContain('05');
+    expect(supported).toContain('0C');
+    expect(supported).toContain('0D');
+    expect(decodeSupportedPidsBitmask('41 00 BE 1F A8')).toEqual([]);
+  });
+});
+
+describe('Mode 01 PID 01 monitor status decoding', () => {
+  it('exposes MIL on/off, stored DTC count, and spark-ignition monitor readiness', () => {
+    // 0x82 = MIL ON + 2 DTCs; 0x17 = continuous misfire/fuel/comp supported, misfire incomplete (0x10)
+    // 0xE5 = Catalyst, Evap, O2, O2 Heater, EGR/VVT supported; 0x05 = Catalyst & Evap incomplete
+    const reading = decodePidResponse('01', '41 01 82 17 E5 05');
+    expect(reading.quality).toBe('valid');
+    expect(reading.value).toBe(2);
+    expect(reading.monitorStatus).toBeDefined();
+    expect(reading.monitorStatus?.milOn).toBe(true);
+    expect(reading.monitorStatus?.dtcCount).toBe(2);
+    expect(reading.monitorStatus?.ignitionType).toBe('spark');
+    expect(reading.monitorStatus?.supportedMonitorCount).toBe(8);
+    expect(reading.monitorStatus?.readyMonitorCount).toBe(5);
+    expect(reading.monitorStatus?.incompleteMonitorCount).toBe(3);
+
+    const misfire = reading.monitorStatus?.monitors.find((m) => m.id === 'misfire');
+    expect(misfire?.supported).toBe(true);
+    expect(misfire?.complete).toBe(false);
+
+    const catalyst = reading.monitorStatus?.monitors.find((m) => m.id === 'catalyst');
+    expect(catalyst?.supported).toBe(true);
+    expect(catalyst?.complete).toBe(false);
+
+    const secondaryAir = reading.monitorStatus?.monitors.find((m) => m.id === 'secondary_air');
+    expect(secondaryAir?.supported).toBe(false);
+    expect(secondaryAir?.complete).toBeNull();
+  });
+
+  it('decodes compression-ignition PID 01 monitors when Byte B bit 3 is set', () => {
+    const reading = decodePidResponse('01', '41 01 00 0F EB 40');
+    expect(reading.quality).toBe('valid');
+    expect(reading.monitorStatus?.milOn).toBe(false);
+    expect(reading.monitorStatus?.dtcCount).toBe(0);
+    expect(reading.monitorStatus?.ignitionType).toBe('compression');
+    const pmFilter = reading.monitorStatus?.monitors.find((m) => m.id === 'pm_filter');
+    expect(pmFilter?.supported).toBe(true);
+    expect(pmFilter?.complete).toBe(false);
+  });
+
+  it('rejects malformed or incomplete PID 01 monitor payloads', () => {
+    // Reserved bit 7 in Byte B set (0x87)
+    const reservedBit = decodePidResponse('01', '41 01 00 87 E5 00');
+    expect(reservedBit.quality).toBe('malformed');
+    expect(reservedBit.value).toBeNull();
+    expect(reservedBit.errorReason).toMatch(/reserved bit 7/i);
+
+    // Unsupported monitor marked incomplete (Byte C = 0x00, Byte D = 0x01)
+    const contradictory = decodePidResponse('01', '41 01 00 07 00 01');
+    expect(contradictory.quality).toBe('malformed');
+    expect(contradictory.value).toBeNull();
+    expect(contradictory.errorReason).toMatch(/incomplete while marked unsupported/i);
+
+    // Compression ignition reserved bit set in Byte C (0x04)
+    const dieselReserved = decodePid01DataBytes([0x00, 0x0f, 0x04, 0x00]);
+    expect(dieselReserved.ok).toBe(false);
+
+    // Truncated & overlong PID 01 payloads
+    expect(decodePidResponse('01', '41 01 81 07').quality).toBe('malformed');
+    expect(decodePidResponse('01', '41 01 81 07 E5 00 FF').quality).toBe('malformed');
+  });
+});
+
+describe('Unsupported PID and malformed response handling', () => {
+  it('never replaces unsupported PID values with zero', () => {
+    const fromNegativeResp = decodePidResponse('10', '7F 01 12');
+    expect(fromNegativeResp.quality).toBe('unsupported');
+    expect(fromNegativeResp.supportStatus).toBe('unsupported');
+    expect(fromNegativeResp.value).toBeNull();
+
+    const fromProfileUnsupported = decodePidResponse('0B', '', {
+      supportStatus: 'unsupported',
+    });
+    expect(fromProfileUnsupported.quality).toBe('unsupported');
+    expect(fromProfileUnsupported.value).toBeNull();
+  });
+
+  it('rejects malformed, truncated, overlong, wrong-header, and NO DATA frames without zeroing', () => {
+    expect(decodePidResponse('0C', '41 0C ZZ').quality).toBe('malformed');
+    expect(decodePidResponse('0C', '41 0C 1A').quality).toBe('malformed');
+    expect(decodePidResponse('0C', '41 0C 1A F8 00').quality).toBe('malformed');
+    expect(decodePidResponse('0C', '41 0D 50').quality).toBe('malformed');
+    expect(decodePidResponse('05', 'NO DATA').quality).toBe('no_data');
+    expect(decodePidResponse('0C', '', { isTimeout: true }).quality).toBe('timeout');
+  });
+});
+
+describe('Mode 03 / 07 / 0A DTC response parsing', () => {
+  it('decodes P0301, P0171, P0420, P0128 byte pairs and 00 00 helper', () => {
+    expect(decodeDtcPair(0x03, 0x01)).toBe('P0301');
+    expect(decodeDtcPair(0x01, 0x71)).toBe('P0171');
+    expect(decodeDtcPair(0x04, 0x20)).toBe('P0420');
+    expect(decodeDtcPair(0x01, 0x28)).toBe('P0128');
+    expect(decodeDtcPair(0x00, 0x00)).toBeNull();
+  });
+
+  it('handles no DTCs (with and without zero padding)', () => {
+    const cleanBare = parseDtcResponse('03', '43 00');
+    expect(cleanBare.quality).toBe('valid');
+    expect(cleanBare.declaredCount).toBe(0);
+    expect(cleanBare.dtcs).toEqual([]);
+    expect(cleanBare.rawBytes).toEqual([0x43, 0x00]);
+
+    const cleanPadded = parseDtcResponse('03', '43 00 00 00');
+    expect(cleanPadded.quality).toBe('valid');
+    expect(cleanPadded.declaredCount).toBe(0);
+    expect(cleanPadded.dtcs).toEqual([]);
+    expect(cleanPadded.rawBytes).toEqual([0x43, 0x00, 0x00, 0x00]);
+
+    expect(parseDtcResponse('07', '47 00 00 00').quality).toBe('valid');
+    expect(parseDtcResponse('0A', '4A 00 00 00').quality).toBe('valid');
+  });
+
+  it('handles one DTC, multiple DTCs, and zero-padded trailing bytes', () => {
+    const oneDtc = parseDtcResponse('03', '43 01 03 01');
+    expect(oneDtc.quality).toBe('valid');
+    expect(oneDtc.declaredCount).toBe(1);
+    expect(oneDtc.dtcs.map((d) => d.code)).toEqual(['P0301']);
+    expect(oneDtc.dtcs[0].status).toBe('stored');
+
+    const oneDtcPadded = parseDtcResponse('07', '47 01 04 20 00 00');
+    expect(oneDtcPadded.quality).toBe('valid');
+    expect(oneDtcPadded.declaredCount).toBe(1);
+    expect(oneDtcPadded.dtcs.map((d) => d.code)).toEqual(['P0420']);
+    expect(oneDtcPadded.dtcs[0].status).toBe('pending');
+    expect(oneDtcPadded.rawBytes).toEqual([0x47, 0x01, 0x04, 0x20, 0x00, 0x00]);
+
+    const multiDtc = parseDtcResponse('03', '43 02 03 01 01 71');
+    expect(multiDtc.quality).toBe('valid');
+    expect(multiDtc.declaredCount).toBe(2);
+    expect(multiDtc.dtcs.map((d) => d.code)).toEqual(['P0301', 'P0171']);
+
+    const permanent = parseDtcResponse('0A', '4A 01 01 28');
+    expect(permanent.quality).toBe('valid');
+    expect(permanent.dtcs[0].status).toBe('permanent');
+    expect(permanent.dtcs[0].code).toBe('P0128');
+  });
+
+  it('rejects truncated payloads without inventing or dropping DTCs', () => {
+    const missingCount = parseDtcResponse('03', '43');
+    expect(missingCount.quality).toBe('malformed');
+    expect(missingCount.dtcs).toEqual([]);
+    expect(missingCount.rawBytes).toEqual([0x43]);
+    expect(missingCount.errorReason).toMatch(/missing DTC count/i);
+
+    const declaredNoPairs = parseDtcResponse('03', '43 01');
+    expect(declaredNoPairs.quality).toBe('malformed');
+    expect(declaredNoPairs.dtcs).toEqual([]);
+    expect(declaredNoPairs.errorReason).toMatch(/Truncated DTC payload/i);
+
+    const declaredTwoGotOne = parseDtcResponse('07', '47 02 03 01');
+    expect(declaredTwoGotOne.quality).toBe('malformed');
+    expect(declaredTwoGotOne.dtcs).toEqual([]);
+    expect(declaredTwoGotOne.rawBytes).toEqual([0x47, 0x02, 0x03, 0x01]);
+  });
+
+  it('rejects odd-length payloads and ambiguous non-zero trailing bytes', () => {
+    const oddZeroPad = parseDtcResponse('03', '43 00 00');
+    expect(oddZeroPad.quality).toBe('malformed');
+    expect(oddZeroPad.dtcs).toEqual([]);
+    expect(oddZeroPad.errorReason).toMatch(/Odd-length DTC payload/i);
+
+    const oddPartialDtc = parseDtcResponse('03', '43 01 03');
+    expect(oddPartialDtc.quality).toBe('malformed');
+    expect(oddPartialDtc.dtcs).toEqual([]);
+
+    const oddExtraByte = parseDtcResponse('0A', '4A 01 01 28 00');
+    expect(oddExtraByte.quality).toBe('malformed');
+    expect(oddExtraByte.dtcs).toEqual([]);
+
+    // Non-zero bytes beyond declared count (1 declared, 2 pairs supplied) must be rejected
+    const ambiguousExtra = parseDtcResponse('03', '43 01 03 01 01 71');
+    expect(ambiguousExtra.quality).toBe('malformed');
+    expect(ambiguousExtra.dtcs).toEqual([]);
+    expect(ambiguousExtra.errorReason).toMatch(/Ambiguous DTC payload/i);
+
+    // Null 00 00 pair inside declared count must be rejected
+    const nullPairDeclared = parseDtcResponse('03', '43 01 00 00');
+    expect(nullPairDeclared.quality).toBe('malformed');
+    expect(nullPairDeclared.dtcs).toEqual([]);
+  });
+
+  it('handles ECU negative responses and unexpected response headers', () => {
+    const negResp = parseDtcResponse('0A', '7F 0A 11');
+    expect(negResp.quality).toBe('ecu_error');
+    expect(negResp.dtcs).toEqual([]);
+    expect(negResp.rawBytes).toEqual([0x7f, 0x0a, 0x11]);
+    expect(negResp.errorReason).toContain('7F 0A 11');
+
+    const wrongModeHeader = parseDtcResponse('03', '47 01 03 01');
+    expect(wrongModeHeader.quality).toBe('malformed');
+    expect(wrongModeHeader.dtcs).toEqual([]);
+    expect(wrongModeHeader.rawBytes).toEqual([0x47, 0x01, 0x03, 0x01]);
+    expect(wrongModeHeader.errorReason).toMatch(/Unexpected DTC response header/i);
+
+    const wrongServiceHeader = parseDtcResponse('07', '41 01 03 01');
+    expect(wrongServiceHeader.quality).toBe('malformed');
+    expect(wrongServiceHeader.dtcs).toEqual([]);
+
+    const invalidHex = parseDtcResponse('03', '43 ZZ 01');
+    expect(invalidHex.quality).toBe('malformed');
+    expect(invalidHex.dtcs).toEqual([]);
+  });
+});
+
+describe('Mode 09 identifier validation', () => {
+  it('accepts a valid 17-character ISO 3779 VIN', () => {
+    // JTNBF4HK1L3091842
+    const hex =
+      '49 02 01 4A 54 4E 42 46 34 48 4B 31 4C 33 30 39 31 38 34 32';
+    const res = decodeMode09VinResponse(hex);
+    expect(res.quality).toBe('valid');
+    expect(res.identifierStatus).toBe('valid_standard_vin');
+    expect(res.standardVin).toBe('JTNBF4HK1L3091842');
+    expect(res.ecuReportedIdentifier).toBe('JTNBF4HK1L3091842');
+    expect(res.recordCount).toBe(1);
+    expect(res.rawBytes.length).toBe(20);
+  });
+
+  it('preserves Japanese frame number as ecuReportedIdentifier without misrepresenting it as standardVin', () => {
+    // NZE161-1048219 (14 chars)
+    const hex = '49 02 01 4E 5A 45 31 36 31 2D 31 30 34 38 32 31 39';
+    const res = decodeMode09VinResponse(hex);
+    expect(res.quality).toBe('malformed');
+    expect(res.standardVin).toBeNull();
+    expect(res.ecuReportedIdentifier).toBe('NZE161-1048219');
+    expect(res.identifierStatus).toBe('non_standard_identifier');
+    expect(res.rawHex).toBe(hex);
+    expect(res.rawBytes.length).toBe(17);
+  });
+
+  it('rejects 17-char strings containing disallowed ISO 3779 characters (I, O, Q, symbols)', () => {
+    // "JTNBF4HKOL3091842" contains 'O'
+    const withO =
+      '49 02 01 4A 54 4E 42 46 34 48 4B 4F 4C 33 30 39 31 38 34 32';
+    const res = decodeMode09VinResponse(withO);
+    expect(res.quality).toBe('malformed');
+    expect(res.standardVin).toBeNull();
+    expect(res.ecuReportedIdentifier).toBe('JTNBF4HKOL3091842');
+    expect(res.identifierStatus).toBe('invalid_vin_format');
+  });
+
+  it('rejects invalid Mode 09 headers, record counts, non-printable bytes, and negative ECU responses', () => {
+    // Wrong record count = 02
+    const badCount =
+      '49 02 02 4A 54 4E 42 46 34 48 4B 31 4C 33 30 39 31 38 34 32';
+    expect(decodeMode09VinResponse(badCount).standardVin).toBeNull();
+    expect(decodeMode09VinResponse(badCount).identifierStatus).toBe('invalid_vin_format');
+
+    // Wrong PID header (49 04)
+    expect(decodeMode09VinResponse('49 04 01 31 32 33').standardVin).toBeNull();
+
+    // Non-printable byte 0x00 inside VIN payload
+    const nonPrintable =
+      '49 02 01 4A 54 4E 42 46 34 48 4B 00 4C 33 30 39 31 38 34 32';
+    expect(decodeMode09VinResponse(nonPrintable).standardVin).toBeNull();
+    expect(decodeMode09VinResponse(nonPrintable).errorReason).toMatch(/non-printable/i);
+
+    // Unsupported negative response
+    const neg = decodeMode09VinResponse('7F 09 12');
+    expect(neg.quality).toBe('unsupported');
+    expect(neg.identifierStatus).toBe('unsupported');
+    expect(neg.standardVin).toBeNull();
+  });
+
+  it('parses Mode 02 freeze-frame entries', () => {
+    const ff = parseFreezeFrameEntries(
+      [
+        { pid: '0C', rawHex: '42 0C 00 19 50' },
+        { pid: '05', rawHex: '42 05 00 7E' },
+      ],
+      0,
+      'P0301'
+    );
+    expect(ff.triggerDtc).toBe('P0301');
+    expect(ff.readings[0].value).toBe(1620);
+    expect(ff.readings[1].value).toBe(86);
+  });
+});
