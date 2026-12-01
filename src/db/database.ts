@@ -109,6 +109,21 @@ export class KurumaDiagDatabase extends Dexie {
         await tx.table('manufacturers').bulkPut(MANUFACTURERS);
         await tx.table('compatibilityEvidence').bulkPut(COMPATIBILITY_EVIDENCE);
       });
+
+    this.version(5)
+      .stores({
+        vehicles:
+          'identity.id, identity.manufacturer, identity.market, identity.variantId, capabilities.compatibilityStatus',
+        manufacturers: 'id, name',
+        compatibilityEvidence: 'id, sourceType, verificationStatus',
+        sessions: 'id, vehicleId, startedAt, completedAt, status',
+        settings: 'id',
+      })
+      .upgrade(async (tx) => {
+        await tx.table('vehicles').bulkPut(SIMULATED_JAPANESE_VEHICLES);
+        await tx.table('manufacturers').bulkPut(MANUFACTURERS);
+        await tx.table('compatibilityEvidence').bulkPut(COMPATIBILITY_EVIDENCE);
+      });
   }
 }
 

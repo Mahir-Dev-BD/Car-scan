@@ -93,6 +93,7 @@ export interface TransmissionConfigurationRecord {
   name: string;
   type: 'cvt' | 'ecvt' | 'automatic' | 'manual' | 'dct' | null;
   gears: number | null;
+  compatibleEngineIds?: string[];
   notes: string | null;
 }
 
@@ -143,6 +144,7 @@ export interface DiagnosticCapabilityProfileRecord {
   supportedPids: PidCode[];
   ecuAddresses: string[];
   ecuProfileIds: string[];
+  ecuSetExceptionNote?: string | null;
   manufacturerSpecificAvailability: ManufacturerSpecificAvailability;
   supportedSystems: VehicleSystemSupport[];
   knownLimitations: string[];
@@ -156,6 +158,11 @@ export interface IdentifierExpectation {
   japaneseFrameExpected: boolean;
   standardVinPatternNote: string | null;
   frameNumberExample: string | null;
+}
+
+export interface PowertrainCombination {
+  engineId: string;
+  transmissionId: string;
 }
 
 export interface MarketVariantRecord {
@@ -172,6 +179,7 @@ export interface MarketVariantRecord {
   transmissionIds: string[];
   defaultEngineId: string;
   defaultTransmissionId: string;
+  powertrainCombinations?: PowertrainCombination[];
   ecuProfileIds: string[];
   capabilityProfileId: string;
   identifierExpectation: IdentifierExpectation;

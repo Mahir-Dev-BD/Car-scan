@@ -1,6 +1,4 @@
-import {
-  VEHICLE_CATALOG_DATASET,
-} from './catalog';
+import { VEHICLE_CATALOG_DATASET } from './catalog';
 import {
   CompatibilityEvidenceRecordSchema,
   DiagnosticCapabilityProfileRecordSchema,
@@ -19,6 +17,7 @@ import type {
   EngineConfigurationRecord,
   ManufacturerRecord,
   MarketVariantRecord,
+  PowertrainCombination,
   TransmissionConfigurationRecord,
   VehicleGenerationRecord,
   VehicleModelRecord,
@@ -87,6 +86,47 @@ function checkDuplicateStringEntries(
   }
 }
 
+export function validateIndividualPowertrainCombination(
+  engine: EngineConfigurationRecord,
+  transmission: TransmissionConfigurationRecord,
+  variantManufacturerId: string
+): string | null {
+  if (engine.manufacturerId !== variantManufacturerId) {
+    return `Engine "${engine.id}" belongs to manufacturer "${engine.manufacturerId}", not variant manufacturer "${variantManufacturerId}"`;
+  }
+  if (transmission.manufacturerId !== variantManufacturerId) {
+    return `Transmission "${transmission.id}" belongs to manufacturer "${transmission.manufacturerId}", not variant manufacturer "${variantManufacturerId}"`;
+  }
+  if (engine.manufacturerId !== transmission.manufacturerId) {
+    return `Engine "${engine.id}" (${engine.manufacturerId}) and transmission "${transmission.id}" (${transmission.manufacturerId}) belong to different manufacturers`;
+  }
+  if (
+    transmission.compatibleEngineIds !== undefined &&
+    !transmission.compatibleEngineIds.includes(engine.id)
+  ) {
+    return `Transmission "${transmission.id}" (${transmission.name}) is not compatible with individual engine "${engine.id}" (${engine.engineCode})`;
+  }
+  if (
+    engine.fuelType === 'Hybrid (Petrol/Electric)' &&
+    transmission.type !== 'ecvt'
+  ) {
+    return `Hybrid engine "${engine.id}" (${engine.engineCode}) cannot pair with non-eCVT transmission "${transmission.id}" (${transmission.name})`;
+  }
+  if (
+    engine.fuelType !== 'Hybrid (Petrol/Electric)' &&
+    transmission.type === 'ecvt'
+  ) {
+    return `Non-hybrid engine "${engine.id}" (${engine.engineCode}) cannot pair with hybrid e-CVT transmission "${transmission.id}"`;
+  }
+  if (
+    engine.ignitionType === 'compression' &&
+    (transmission.type === 'cvt' || transmission.type === 'ecvt')
+  ) {
+    return `Compression-ignition diesel engine "${engine.id}" (${engine.engineCode}) cannot pair with CVT/e-CVT transmission "${transmission.id}"`;
+  }
+  return null;
+}
+
 export function validateCatalogIntegrity(
   dataset: VehicleCatalogDataset = VEHICLE_CATALOG_DATASET
 ): CatalogIntegrityResult {
@@ -96,7 +136,12 @@ export function validateCatalogIntegrity(
   const validateSchemas = <T extends { id: string }>(
     records: readonly T[],
     entity: string,
-    schema: { safeParse: (d: unknown) => { success: boolean; error?: { issues: Array<{ message: string }> } } }
+    schema: {
+      safeParse: (d: unknown) => {
+        success: boolean;
+        error?: { issues: Array<{ message: string }> };
+      };
+    }
   ) => {
     for (const item of records) {
       const parsed = schema.safeParse(item);
@@ -159,7 +204,7 @@ export function validateCatalogIntegrity(
     }
   }
 
-  // 5. Verify engines, transmissions, ECUs -> manufacturer
+  // 5. Verify engines, transmissions, ECUs -> manufacturer and transmission.compatibleEngineIds
   for (const eng of dataset.engines) {
     if (!mfgMap.has(eng.manufacturerId)) {
       issues.push({
@@ -177,6 +222,31 @@ export function validateCatalogIntegrity(
         message: `Transmission "${trans.id}" references missing manufacturerId "${trans.manufacturerId}"`,
       });
     }
+    if (trans.compatibleEngineIds) {
+      checkDuplicateStringEntries(
+        trans.compatibleEngineIds,
+        'transmission',
+        trans.id,
+        'compatibleEngineIds',
+        issues
+      );
+      for (const engId of trans.compatibleEngineIds) {
+        const eng = engineMap.get(engId);
+        if (!eng) {
+          issues.push({
+            entity: 'transmission',
+            recordId: trans.id,
+            message: `Transmission "${trans.id}" compatibleEngineIds references missing engine "${engId}"`,
+          });
+        } else if (eng.manufacturerId !== trans.manufacturerId) {
+          issues.push({
+            entity: 'transmission',
+            recordId: trans.id,
+            message: `Transmission "${trans.id}" (${trans.manufacturerId}) compatibleEngineIds references cross-manufacturer engine "${engId}" (${eng.manufacturerId})`,
+          });
+        }
+      }
+    }
   }
   for (const ecu of dataset.ecuProfiles) {
     if (!mfgMap.has(ecu.manufacturerId)) {
@@ -188,7 +258,11 @@ export function validateCatalogIntegrity(
     }
   }
 
-  // 6. Verify market variants referential integrity & engine/transmission compatibility
+  // Track vehicle identity + powertrain signatures to detect duplicate market variants
+  const seenIdentityPowertrainKeys = new Map<string, string>();
+  const seenVariantSignatures = new Map<string, string>();
+
+  // 6. Verify market variants referential integrity, manufacturer ownership, powertrain pairings & duplicates
   for (const variant of dataset.marketVariants) {
     if (!mfgMap.has(variant.manufacturerId)) {
       issues.push({
@@ -270,6 +344,7 @@ export function validateCatalogIntegrity(
       issues
     );
 
+    // Check every engine belongs to the variant's manufacturer
     const variantEngines: EngineConfigurationRecord[] = [];
     for (const engId of variant.engineIds) {
       const eng = engineMap.get(engId);
@@ -280,10 +355,18 @@ export function validateCatalogIntegrity(
           message: `Variant "${variant.id}" references missing engineId "${engId}"`,
         });
       } else {
+        if (eng.manufacturerId !== variant.manufacturerId) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: `Variant "${variant.id}" (${variant.manufacturerId}) references engine "${eng.id}" belonging to "${eng.manufacturerId}"`,
+          });
+        }
         variantEngines.push(eng);
       }
     }
 
+    // Check every transmission belongs to the variant's manufacturer
     const variantTransmissions: TransmissionConfigurationRecord[] = [];
     for (const trId of variant.transmissionIds) {
       const tr = transMap.get(trId);
@@ -294,6 +377,13 @@ export function validateCatalogIntegrity(
           message: `Variant "${variant.id}" references missing transmissionId "${trId}"`,
         });
       } else {
+        if (tr.manufacturerId !== variant.manufacturerId) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: `Variant "${variant.id}" (${variant.manufacturerId}) references transmission "${tr.id}" belonging to "${tr.manufacturerId}"`,
+          });
+        }
         variantTransmissions.push(tr);
       }
     }
@@ -313,35 +403,149 @@ export function validateCatalogIntegrity(
       });
     }
 
-    // Powertrain consistency: non-hybrid petrol engines must not pair with hybrid e-CVT transaxles and vice versa
-    const hasOnlyHybridEngines =
-      variantEngines.length > 0 &&
-      variantEngines.every((e) => e.fuelType === 'Hybrid (Petrol/Electric)');
-    const hasOnlyNonHybridEngines =
-      variantEngines.length > 0 &&
-      variantEngines.every((e) => e.fuelType !== 'Hybrid (Petrol/Electric)');
+    // Validate individual engine/transmission combinations
+    const combinationsToValidate: PowertrainCombination[] =
+      variant.powertrainCombinations !== undefined
+        ? variant.powertrainCombinations
+        : variant.engineIds.flatMap((engineId) =>
+            variant.transmissionIds.map((transmissionId) => ({
+              engineId,
+              transmissionId,
+            }))
+          );
 
-    if (hasOnlyHybridEngines && variantTransmissions.some((t) => t.type !== 'ecvt')) {
+    if (variant.powertrainCombinations !== undefined) {
+      if (variant.powertrainCombinations.length === 0) {
+        issues.push({
+          entity: 'marketVariant',
+          recordId: variant.id,
+          message: `Variant "${variant.id}" defines empty powertrainCombinations`,
+        });
+      }
+      const pairSeen = new Set<string>();
+      for (const combo of variant.powertrainCombinations) {
+        const pairKey = `${combo.engineId}|${combo.transmissionId}`;
+        if (pairSeen.has(pairKey)) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: `Variant "${variant.id}" has duplicate powertrainCombination (${combo.engineId}, ${combo.transmissionId})`,
+          });
+        }
+        pairSeen.add(pairKey);
+
+        if (!variant.engineIds.includes(combo.engineId)) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: `Variant "${variant.id}" powertrainCombination references engine "${combo.engineId}" not in variant.engineIds`,
+          });
+        }
+        if (!variant.transmissionIds.includes(combo.transmissionId)) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: `Variant "${variant.id}" powertrainCombination references transmission "${combo.transmissionId}" not in variant.transmissionIds`,
+          });
+        }
+      }
+
+      const defaultSupported = variant.powertrainCombinations.some(
+        (c) =>
+          c.engineId === variant.defaultEngineId &&
+          c.transmissionId === variant.defaultTransmissionId
+      );
+      if (!defaultSupported) {
+        issues.push({
+          entity: 'marketVariant',
+          recordId: variant.id,
+          message: `Variant "${variant.id}" default powertrain (${variant.defaultEngineId}, ${variant.defaultTransmissionId}) is missing from powertrainCombinations`,
+        });
+      }
+
+      for (const engId of variant.engineIds) {
+        if (!variant.powertrainCombinations.some((c) => c.engineId === engId)) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: `Variant "${variant.id}" engine "${engId}" has no entry in powertrainCombinations`,
+          });
+        }
+      }
+      for (const trId of variant.transmissionIds) {
+        if (!variant.powertrainCombinations.some((c) => c.transmissionId === trId)) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: `Variant "${variant.id}" transmission "${trId}" has no entry in powertrainCombinations`,
+          });
+        }
+      }
+    }
+
+    for (const combo of combinationsToValidate) {
+      const eng = engineMap.get(combo.engineId);
+      const tr = transMap.get(combo.transmissionId);
+      if (eng && tr) {
+        const comboError = validateIndividualPowertrainCombination(
+          eng,
+          tr,
+          variant.manufacturerId
+        );
+        if (comboError) {
+          issues.push({
+            entity: 'marketVariant',
+            recordId: variant.id,
+            message: comboError,
+          });
+        }
+      }
+    }
+
+    // Duplicate vehicle identity + powertrain configuration detection
+    const normalizedChassis = variant.chassisCode.trim().toUpperCase();
+    const sortedEngines = [...variant.engineIds].sort().join(',');
+    const sortedTransmissions = [...variant.transmissionIds].sort().join(',');
+    const fullSignature = `${variant.market}|${variant.generationId}|${normalizedChassis}|${sortedEngines}|${sortedTransmissions}`;
+    const existingVariant = seenVariantSignatures.get(fullSignature);
+    if (existingVariant && existingVariant !== variant.id) {
       issues.push({
         entity: 'marketVariant',
         recordId: variant.id,
-        message: `Hybrid variant "${variant.id}" lists non-eCVT transmission(s)`,
+        message: `Duplicate vehicle identity/powertrain configuration: "${variant.id}" duplicates "${existingVariant}" (${variant.market}, ${variant.generationId}, ${normalizedChassis})`,
       });
-    }
-    if (hasOnlyNonHybridEngines && variantTransmissions.some((t) => t.type === 'ecvt')) {
-      issues.push({
-        entity: 'marketVariant',
-        recordId: variant.id,
-        message: `Non-hybrid variant "${variant.id}" lists hybrid e-CVT transmission`,
-      });
+    } else {
+      seenVariantSignatures.set(fullSignature, variant.id);
     }
 
+    for (const combo of combinationsToValidate) {
+      const comboKey = `${variant.market}|${variant.generationId}|${normalizedChassis}|${combo.engineId}|${combo.transmissionId}`;
+      const existingComboOwner = seenIdentityPowertrainKeys.get(comboKey);
+      if (existingComboOwner && existingComboOwner !== variant.id) {
+        issues.push({
+          entity: 'marketVariant',
+          recordId: variant.id,
+          message: `Duplicate market/generation/chassis/powertrain combination (${variant.market}, ${variant.generationId}, ${normalizedChassis}, ${combo.engineId}, ${combo.transmissionId}) already defined by "${existingComboOwner}"`,
+        });
+      } else {
+        seenIdentityPowertrainKeys.set(comboKey, variant.id);
+      }
+    }
+
+    // Check every ECU belongs to the variant's manufacturer
     for (const ecuId of variant.ecuProfileIds) {
-      if (!ecuMap.has(ecuId)) {
+      const ecu = ecuMap.get(ecuId);
+      if (!ecu) {
         issues.push({
           entity: 'marketVariant',
           recordId: variant.id,
           message: `Variant "${variant.id}" references missing ecuProfileId "${ecuId}"`,
+        });
+      } else if (ecu.manufacturerId !== variant.manufacturerId) {
+        issues.push({
+          entity: 'marketVariant',
+          recordId: variant.id,
+          message: `Variant "${variant.id}" (${variant.manufacturerId}) references ECU "${ecu.id}" belonging to "${ecu.manufacturerId}"`,
         });
       }
     }
@@ -362,7 +566,7 @@ export function validateCatalogIntegrity(
     }
   }
 
-  // 7. Verify capability profiles -> variant, ecus, evidence
+  // 7. Verify capability profiles -> variant, ECU association/set equality, and evidence separation
   for (const cap of dataset.capabilityProfiles) {
     const variant = variantMap.get(cap.variantId);
     if (!variant) {
@@ -371,12 +575,42 @@ export function validateCatalogIntegrity(
         recordId: cap.id,
         message: `Capability profile "${cap.id}" references missing variantId "${cap.variantId}"`,
       });
-    } else if (variant.isSimulatedExample && cap.compatibilityStatus === 'verified') {
-      issues.push({
-        entity: 'capabilityProfile',
-        recordId: cap.id,
-        message: `Simulated variant "${variant.id}" capability profile cannot have "verified" status`,
-      });
+    } else {
+      if (variant.isSimulatedExample && cap.compatibilityStatus === 'verified') {
+        issues.push({
+          entity: 'capabilityProfile',
+          recordId: cap.id,
+          message: `Simulated variant "${variant.id}" capability profile cannot have "verified" status`,
+        });
+      }
+
+      // Check 4: Every ECU referenced by capability profile must be associated with parent variant
+      for (const ecuId of cap.ecuProfileIds) {
+        if (!variant.ecuProfileIds.includes(ecuId)) {
+          issues.push({
+            entity: 'capabilityProfile',
+            recordId: cap.id,
+            message: `Capability profile "${cap.id}" references ECU "${ecuId}" which is not associated with parent variant "${variant.id}"`,
+          });
+        }
+      }
+
+      // Check 5: Capability profile ECU set must match parent variant ECU set unless explicitly documented exception exists
+      const missingFromCap = variant.ecuProfileIds.filter(
+        (ecuId) => !cap.ecuProfileIds.includes(ecuId)
+      );
+      if (missingFromCap.length > 0) {
+        const hasException = Boolean(
+          cap.ecuSetExceptionNote && cap.ecuSetExceptionNote.trim().length > 0
+        );
+        if (!hasException) {
+          issues.push({
+            entity: 'capabilityProfile',
+            recordId: cap.id,
+            message: `Capability profile "${cap.id}" ECU set differs from parent variant "${variant.id}" (missing: ${missingFromCap.join(', ')}) without an ecuSetExceptionNote`,
+          });
+        }
+      }
     }
 
     checkDuplicateStringEntries(
@@ -402,12 +636,21 @@ export function validateCatalogIntegrity(
           recordId: cap.id,
           message: `Capability profile "${cap.id}" references missing ecuProfileId "${ecuId}"`,
         });
-      } else if (!cap.ecuAddresses.includes(ecu.ecuAddress)) {
-        issues.push({
-          entity: 'capabilityProfile',
-          recordId: cap.id,
-          message: `Capability profile "${cap.id}" ecuAddresses omits "${ecu.ecuAddress}" from ECU "${ecuId}"`,
-        });
+      } else {
+        if (variant && ecu.manufacturerId !== variant.manufacturerId) {
+          issues.push({
+            entity: 'capabilityProfile',
+            recordId: cap.id,
+            message: `Capability profile "${cap.id}" references ECU "${ecuId}" belonging to "${ecu.manufacturerId}", not "${variant.manufacturerId}"`,
+          });
+        }
+        if (!cap.ecuAddresses.includes(ecu.ecuAddress)) {
+          issues.push({
+            entity: 'capabilityProfile',
+            recordId: cap.id,
+            message: `Capability profile "${cap.id}" ecuAddresses omits "${ecu.ecuAddress}" from ECU "${ecuId}"`,
+          });
+        }
       }
     }
 
@@ -425,21 +668,52 @@ export function validateCatalogIntegrity(
       }
     }
 
+    const hasVerifiedVehicleEvidence = linkedEvidence.some(
+      (ev) =>
+        ev.evidenceScope === 'vehicle_specific' &&
+        ev.verificationStatus === 'verified'
+    );
+    const hasPartiallyOrVerifiedVehicleEvidence = linkedEvidence.some(
+      (ev) =>
+        ev.evidenceScope === 'vehicle_specific' &&
+        (ev.verificationStatus === 'partially_verified' ||
+          ev.verificationStatus === 'verified')
+    );
+
+    if (cap.compatibilityStatus === 'verified' && !hasVerifiedVehicleEvidence) {
+      issues.push({
+        entity: 'capabilityProfile',
+        recordId: cap.id,
+        message: `Capability profile "${cap.id}" claims "verified" without verified vehicle-specific evidence`,
+      });
+    }
     if (
-      cap.compatibilityStatus === 'verified' ||
-      cap.compatibilityStatus === 'partially_verified'
+      cap.compatibilityStatus === 'partially_verified' &&
+      !hasPartiallyOrVerifiedVehicleEvidence
     ) {
-      const hasVehicleEvidence = linkedEvidence.some(
-        (ev) =>
-          ev.evidenceScope === 'vehicle_specific' &&
-          (ev.verificationStatus === 'verified' ||
-            ev.verificationStatus === 'partially_verified')
-      );
-      if (!hasVehicleEvidence) {
+      issues.push({
+        entity: 'capabilityProfile',
+        recordId: cap.id,
+        message: `Capability profile "${cap.id}" claims "partially_verified" without vehicle-specific evidence (standards-level references are insufficient)`,
+      });
+    }
+
+    for (const sys of cap.supportedSystems) {
+      if (sys.status === 'verified' && !hasVerifiedVehicleEvidence) {
         issues.push({
           entity: 'capabilityProfile',
           recordId: cap.id,
-          message: `Capability profile "${cap.id}" claims "${cap.compatibilityStatus}" without vehicle-specific verified/partially_verified evidence`,
+          message: `Capability profile "${cap.id}" system "${sys.system}" claims "verified" without verified vehicle-specific evidence`,
+        });
+      }
+      if (
+        sys.status === 'partially_verified' &&
+        !hasPartiallyOrVerifiedVehicleEvidence
+      ) {
+        issues.push({
+          entity: 'capabilityProfile',
+          recordId: cap.id,
+          message: `Capability profile "${cap.id}" system "${sys.system}" claims "partially_verified" without vehicle-specific evidence`,
         });
       }
     }

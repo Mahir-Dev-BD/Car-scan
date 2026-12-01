@@ -10,6 +10,7 @@ import {
   VEHICLE_GENERATIONS,
   VEHICLE_MODELS,
 } from './catalog';
+import { validateIndividualPowertrainCombination } from './integrity';
 import { isValidJapaneseFrameNumber } from './schemas';
 import type {
   CompatibilityEvidenceRecord,
@@ -364,6 +365,22 @@ export function validateAndResolveVehicleProfile(
     };
   }
 
+  const chosenEngineId = options?.engineId ?? variant.defaultEngineId;
+  const chosenTransmissionId = options?.transmissionId ?? variant.defaultTransmissionId;
+
+  if (
+    variant.powertrainCombinations !== undefined &&
+    !variant.powertrainCombinations.some(
+      (c) => c.engineId === chosenEngineId && c.transmissionId === chosenTransmissionId
+    )
+  ) {
+    return {
+      ok: false,
+      code: 'INCOMPATIBLE_TRANSMISSION',
+      error: `Engine "${chosenEngineId}" and transmission "${chosenTransmissionId}" combination is not valid for variant "${variant.id}".`,
+    };
+  }
+
   const modelYear =
     options?.modelYear !== undefined
       ? options.modelYear
@@ -385,10 +402,7 @@ export function validateAndResolveVehicleProfile(
     (c) => c.id === variant.capabilityProfileId
   );
 
-  const chosenEngineId = options?.engineId ?? variant.defaultEngineId;
   const engine = ENGINE_CONFIGURATIONS.find((e) => e.id === chosenEngineId);
-
-  const chosenTransmissionId = options?.transmissionId ?? variant.defaultTransmissionId;
   const transmission = TRANSMISSION_CONFIGURATIONS.find(
     (t) => t.id === chosenTransmissionId
   );
@@ -408,6 +422,19 @@ export function validateAndResolveVehicleProfile(
       ok: false,
       code: 'MISSING_CATALOG_REFERENCE',
       error: `Catalog reference missing while resolving variant "${variant.id}".`,
+    };
+  }
+
+  const comboError = validateIndividualPowertrainCombination(
+    engine,
+    transmission,
+    variant.manufacturerId
+  );
+  if (comboError) {
+    return {
+      ok: false,
+      code: 'INCOMPATIBLE_TRANSMISSION',
+      error: comboError,
     };
   }
 

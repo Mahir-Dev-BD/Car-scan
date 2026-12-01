@@ -466,6 +466,18 @@ export const ENGINE_CONFIGURATIONS: EngineConfigurationRecord[] = [
     emissionsStandard: null,
     notes: '3.0L common-rail turbodiesel (compression ignition).',
   },
+  {
+    id: 'lexus-2zr-fxe',
+    manufacturerId: 'lexus',
+    engineCode: '2ZR-FXE',
+    displacementCc: 1798,
+    cylinders: 4,
+    aspiration: 'hybrid_na',
+    fuelType: 'Hybrid (Petrol/Electric)',
+    ignitionType: 'spark',
+    emissionsStandard: null,
+    notes: '1.8L Atkinson-cycle Lexus CT 200h hybrid engine configuration.',
+  },
 ];
 
 export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
@@ -476,6 +488,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'Super CVT-i',
     type: 'cvt',
     gears: null,
+    compatibleEngineIds: ['toyota-1nz-fe'],
     notes: 'Continuously variable transmission; exact unit code depends on model year.',
   },
   {
@@ -485,6 +498,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'e-CVT Planetary',
     type: 'ecvt',
     gears: null,
+    compatibleEngineIds: ['toyota-1nz-fxe', 'toyota-2zr-fxe', 'toyota-a25a-fxs'],
     notes: 'Power-split planetary hybrid transaxle (no discrete stepped gears).',
   },
   {
@@ -494,6 +508,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: '5-Speed Manual',
     type: 'manual',
     gears: 5,
+    compatibleEngineIds: ['toyota-1nz-fe'],
     notes: 'Available on JDM base 1NZ-FE Axio/Fielder trims.',
   },
   {
@@ -503,6 +518,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'CVT (G-Design Shift)',
     type: 'cvt',
     gears: null,
+    compatibleEngineIds: ['honda-l15b7'],
     notes: null,
   },
   {
@@ -512,6 +528,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'e-CVT Two-Motor Hybrid',
     type: 'ecvt',
     gears: null,
+    compatibleEngineIds: ['honda-lfa'],
     notes: null,
   },
   {
@@ -521,6 +538,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'Xtronic CVT (4WD)',
     type: 'cvt',
     gears: null,
+    compatibleEngineIds: ['nissan-mr20dd'],
     notes: null,
   },
   {
@@ -530,6 +548,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'INVECS-III CVT',
     type: 'cvt',
     gears: null,
+    compatibleEngineIds: ['mitsubishi-4j11'],
     notes: null,
   },
   {
@@ -539,6 +558,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'Skyactiv-Drive 6-Speed AT',
     type: 'automatic',
     gears: 6,
+    compatibleEngineIds: ['mazda-pe-vps'],
     notes: null,
   },
   {
@@ -548,6 +568,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'CVT',
     type: 'cvt',
     gears: null,
+    compatibleEngineIds: ['suzuki-k12c'],
     notes: null,
   },
   {
@@ -557,6 +578,7 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: 'Lineartronic CVT (AWD)',
     type: 'cvt',
     gears: null,
+    compatibleEngineIds: ['subaru-fb25'],
     notes: null,
   },
   {
@@ -566,7 +588,18 @@ export const TRANSMISSION_CONFIGURATIONS: TransmissionConfigurationRecord[] = [
     name: '6-Speed Automatic (REV-Tronic)',
     type: 'automatic',
     gears: 6,
+    compatibleEngineIds: ['isuzu-4jj3-tcx'],
     notes: null,
+  },
+  {
+    id: 'lexus-ecvt',
+    manufacturerId: 'lexus',
+    code: null,
+    name: 'e-CVT Planetary (Lexus Hybrid)',
+    type: 'ecvt',
+    gears: null,
+    compatibleEngineIds: ['lexus-2zr-fxe'],
+    notes: 'Lexus CT 200h planetary hybrid transaxle.',
   },
 ];
 
@@ -1062,6 +1095,10 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['toyota-super-cvti', 'toyota-5mt'],
     defaultEngineId: 'toyota-1nz-fe',
     defaultTransmissionId: 'toyota-super-cvti',
+    powertrainCombinations: [
+      { engineId: 'toyota-1nz-fe', transmissionId: 'toyota-super-cvti' },
+      { engineId: 'toyota-1nz-fe', transmissionId: 'toyota-5mt' },
+    ],
     ecuProfileIds: ['ecu-corolla-nze161'],
     capabilityProfileId: 'cap-corolla-nze161-bd',
     identifierExpectation: {
@@ -1087,6 +1124,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['toyota-ecvt'],
     defaultEngineId: 'toyota-a25a-fxs',
     defaultTransmissionId: 'toyota-ecvt',
+    powertrainCombinations: [
+      { engineId: 'toyota-a25a-fxs', transmissionId: 'toyota-ecvt' },
+    ],
     ecuProfileIds: ['ecu-camry-xv70'],
     capabilityProfileId: 'cap-camry-xv70-global',
     identifierExpectation: {
@@ -1112,6 +1152,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['honda-cvt'],
     defaultEngineId: 'honda-l15b7',
     defaultTransmissionId: 'honda-cvt',
+    powertrainCombinations: [
+      { engineId: 'honda-l15b7', transmissionId: 'honda-cvt' },
+    ],
     ecuProfileIds: ['ecu-civic-fc1'],
     capabilityProfileId: 'cap-civic-fc1-global',
     identifierExpectation: {
@@ -1137,6 +1180,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['honda-immd-ecvt'],
     defaultEngineId: 'honda-lfa',
     defaultTransmissionId: 'honda-immd-ecvt',
+    powertrainCombinations: [
+      { engineId: 'honda-lfa', transmissionId: 'honda-immd-ecvt' },
+    ],
     ecuProfileIds: ['ecu-accord-cr6'],
     capabilityProfileId: 'cap-accord-cr6-jdm',
     identifierExpectation: {
@@ -1162,6 +1208,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['nissan-xtronic-cvt'],
     defaultEngineId: 'nissan-mr20dd',
     defaultTransmissionId: 'nissan-xtronic-cvt',
+    powertrainCombinations: [
+      { engineId: 'nissan-mr20dd', transmissionId: 'nissan-xtronic-cvt' },
+    ],
     ecuProfileIds: ['ecu-xtrail-nt32'],
     capabilityProfileId: 'cap-xtrail-t32-bd',
     identifierExpectation: {
@@ -1187,6 +1236,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['mitsubishi-invecs3-cvt'],
     defaultEngineId: 'mitsubishi-4j11',
     defaultTransmissionId: 'mitsubishi-invecs3-cvt',
+    powertrainCombinations: [
+      { engineId: 'mitsubishi-4j11', transmissionId: 'mitsubishi-invecs3-cvt' },
+    ],
     ecuProfileIds: ['ecu-outlander-gf7w'],
     capabilityProfileId: 'cap-outlander-gf7w-global',
     identifierExpectation: {
@@ -1212,6 +1264,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['mazda-skyactiv-6at'],
     defaultEngineId: 'mazda-pe-vps',
     defaultTransmissionId: 'mazda-skyactiv-6at',
+    powertrainCombinations: [
+      { engineId: 'mazda-pe-vps', transmissionId: 'mazda-skyactiv-6at' },
+    ],
     ecuProfileIds: ['ecu-mazda3-bp'],
     capabilityProfileId: 'cap-mazda3-bp-global',
     identifierExpectation: {
@@ -1237,6 +1292,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['suzuki-cvt'],
     defaultEngineId: 'suzuki-k12c',
     defaultTransmissionId: 'suzuki-cvt',
+    powertrainCombinations: [
+      { engineId: 'suzuki-k12c', transmissionId: 'suzuki-cvt' },
+    ],
     ecuProfileIds: ['ecu-swift-zc83s'],
     capabilityProfileId: 'cap-swift-zc83s-jdm',
     identifierExpectation: {
@@ -1262,6 +1320,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['subaru-lineartronic-cvt'],
     defaultEngineId: 'subaru-fb25',
     defaultTransmissionId: 'subaru-lineartronic-cvt',
+    powertrainCombinations: [
+      { engineId: 'subaru-fb25', transmissionId: 'subaru-lineartronic-cvt' },
+    ],
     ecuProfileIds: ['ecu-forester-sk9'],
     capabilityProfileId: 'cap-forester-sk9-jdm',
     identifierExpectation: {
@@ -1283,10 +1344,13 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     variantName: 'CT 200h Version C (JDM / BD Import)',
     chassisCode: 'ZWA10',
     modelYearRange: { startYear: 2012, endYear: 2022, notes: null },
-    engineIds: ['toyota-2zr-fxe'],
-    transmissionIds: ['toyota-ecvt'],
-    defaultEngineId: 'toyota-2zr-fxe',
-    defaultTransmissionId: 'toyota-ecvt',
+    engineIds: ['lexus-2zr-fxe'],
+    transmissionIds: ['lexus-ecvt'],
+    defaultEngineId: 'lexus-2zr-fxe',
+    defaultTransmissionId: 'lexus-ecvt',
+    powertrainCombinations: [
+      { engineId: 'lexus-2zr-fxe', transmissionId: 'lexus-ecvt' },
+    ],
     ecuProfileIds: ['ecu-lexus-ct-zwa10'],
     capabilityProfileId: 'cap-lexus-ct200h-zwa10-bd',
     identifierExpectation: {
@@ -1312,6 +1376,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['toyota-ecvt'],
     defaultEngineId: 'toyota-2zr-fxe',
     defaultTransmissionId: 'toyota-ecvt',
+    powertrainCombinations: [
+      { engineId: 'toyota-2zr-fxe', transmissionId: 'toyota-ecvt' },
+    ],
     ecuProfileIds: ['ecu-corolla-zwe211-global'],
     capabilityProfileId: 'cap-corolla-zwe211-global',
     identifierExpectation: {
@@ -1337,6 +1404,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['isuzu-6at'],
     defaultEngineId: 'isuzu-4jj3-tcx',
     defaultTransmissionId: 'isuzu-6at',
+    powertrainCombinations: [
+      { engineId: 'isuzu-4jj3-tcx', transmissionId: 'isuzu-6at' },
+    ],
     ecuProfileIds: ['ecu-isuzu-dmax-rg01'],
     capabilityProfileId: 'cap-isuzu-dmax-rg01-global',
     identifierExpectation: {
@@ -1362,6 +1432,9 @@ export const MARKET_VARIANTS: MarketVariantRecord[] = [
     transmissionIds: ['toyota-ecvt'],
     defaultEngineId: 'toyota-1nz-fxe',
     defaultTransmissionId: 'toyota-ecvt',
+    powertrainCombinations: [
+      { engineId: 'toyota-1nz-fxe', transmissionId: 'toyota-ecvt' },
+    ],
     ecuProfileIds: ['ecu-corolla-nke165'],
     capabilityProfileId: 'cap-corolla-nke165-bd',
     identifierExpectation: {

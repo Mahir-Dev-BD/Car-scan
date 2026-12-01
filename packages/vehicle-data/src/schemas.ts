@@ -122,6 +122,7 @@ export const TransmissionConfigurationRecordSchema = z.object({
   name: z.string().min(1),
   type: z.enum(['cvt', 'ecvt', 'automatic', 'manual', 'dct']).nullable(),
   gears: z.number().int().positive().nullable(),
+  compatibleEngineIds: z.array(z.string().min(1)).optional(),
   notes: z.string().nullable(),
 });
 
@@ -152,17 +153,72 @@ export const CompatibilityEvidenceRecordSchema = z
   })
   .superRefine((ev, ctx) => {
     if (
+      (ev.evidenceScope === 'simulation_fixture' &&
+        (ev.sourceType !== 'internal_simulation_fixture' ||
+          ev.verificationStatus !== 'simulated_example')) ||
+      (ev.sourceType === 'internal_simulation_fixture' &&
+        ev.evidenceScope !== 'simulation_fixture')
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Simulation fixture evidence must use sourceType "internal_simulation_fixture", evidenceScope "simulation_fixture", and status "simulated_example"',
+        path: ['evidenceScope'],
+      });
+    }
+
+    if (
+      ev.evidenceScope === 'standards_level' &&
+      (ev.sourceType === 'field_observation' ||
+        ev.sourceType === 'internal_simulation_fixture')
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Standards-level evidence must be kept separate from field observations and simulation fixtures',
+        path: ['evidenceScope'],
+      });
+    }
+
+    if (
+      ev.evidenceScope === 'vehicle_specific' &&
+      ev.sourceType === 'iso_sae_standard'
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Generic ISO/SAE standards cannot be classified as vehicle-specific compatibility evidence',
+        path: ['evidenceScope'],
+      });
+    }
+
+    if (
       ev.sourceType !== 'internal_simulation_fixture' &&
+      ev.sourceType !== 'field_observation' &&
       (ev.sourceUrl === null || ev.dateChecked === null) &&
       ev.verificationStatus !== 'unverified'
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          'External evidence without a checked URL and dateChecked must be marked "unverified"',
+          'External documentary evidence without a checked URL and dateChecked must be marked "unverified"',
         path: ['verificationStatus'],
       });
     }
+
+    if (
+      ev.sourceType === 'field_observation' &&
+      ev.dateChecked === null &&
+      ev.verificationStatus !== 'unverified'
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Field observation evidence without a dateChecked must be marked "unverified"',
+        path: ['verificationStatus'],
+      });
+    }
+
     if (
       ev.evidenceScope === 'standards_level' &&
       (ev.verificationStatus === 'verified' || ev.verificationStatus === 'partially_verified')
@@ -170,7 +226,7 @@ export const CompatibilityEvidenceRecordSchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          'Standards-level evidence alone cannot carry vehicle verification status without a checked external source',
+          'Standards-level evidence alone cannot carry vehicle verification status',
         path: ['verificationStatus'],
       });
     }
@@ -198,6 +254,7 @@ export const DiagnosticCapabilityProfileRecordSchema = z.object({
   supportedPids: z.array(PidCodeSchema).min(1),
   ecuAddresses: z.array(z.string()).min(1),
   ecuProfileIds: z.array(z.string()).min(1),
+  ecuSetExceptionNote: z.string().nullable().optional(),
   manufacturerSpecificAvailability: ManufacturerSpecificAvailabilitySchema,
   supportedSystems: z.array(VehicleSystemSupportSchema).min(1),
   knownLimitations: z.array(z.string()),
@@ -220,6 +277,14 @@ export const MarketVariantRecordSchema = z.object({
   transmissionIds: z.array(z.string()).min(1),
   defaultEngineId: z.string().min(1),
   defaultTransmissionId: z.string().min(1),
+  powertrainCombinations: z
+    .array(
+      z.object({
+        engineId: z.string().min(1),
+        transmissionId: z.string().min(1),
+      })
+    )
+    .optional(),
   ecuProfileIds: z.array(z.string()).min(1),
   capabilityProfileId: z.string().min(1),
   identifierExpectation: z.object({

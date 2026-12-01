@@ -485,13 +485,18 @@ describe('Milestone 2.1: Vehicle Intelligence & Data Integrity', () => {
             engineIds: ['toyota-1nz-fe'],
             transmissionIds: ['toyota-ecvt'],
             defaultTransmissionId: 'toyota-ecvt',
+            powertrainCombinations: [
+              { engineId: 'toyota-1nz-fe', transmissionId: 'toyota-ecvt' },
+            ],
           },
         ],
       });
       expect(duplicatedAndMixed.valid).toBe(false);
       expect(duplicatedAndMixed.issues.some((i) => i.message.includes('Duplicate'))).toBe(true);
       expect(
-        duplicatedAndMixed.issues.some((i) => i.message.includes('hybrid e-CVT transmission'))
+        duplicatedAndMixed.issues.some((i) =>
+          i.message.includes('not compatible with individual engine')
+        )
       ).toBe(true);
 
       // Missing capability, ECU, and evidence references + invalid defaultEngineId
@@ -523,6 +528,352 @@ describe('Milestone 2.1: Vehicle Intelligence & Data Integrity', () => {
       expect(
         missingRefs.issues.some((i) => i.message.includes('not in variant.engineIds'))
       ).toBe(true);
+    });
+  });
+
+  describe('9. Milestone 2.2: Catalog integrity hardening negative tests', () => {
+    it('rejects a Toyota variant referencing a Honda engine', () => {
+      const result = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        marketVariants: VEHICLE_CATALOG_DATASET.marketVariants.map((v) =>
+          v.id === 'toyota-corolla-nze161-bd'
+            ? {
+                ...v,
+                engineIds: ['honda-l15b7'],
+                defaultEngineId: 'honda-l15b7',
+                powertrainCombinations: [
+                  { engineId: 'honda-l15b7', transmissionId: 'toyota-super-cvti' },
+                  { engineId: 'honda-l15b7', transmissionId: 'toyota-5mt' },
+                ],
+              }
+            : v
+        ),
+      });
+      expect(result.valid).toBe(false);
+      expect(
+        result.issues.some(
+          (i) =>
+            i.recordId === 'toyota-corolla-nze161-bd' &&
+            i.message.includes('honda-l15b7') &&
+            i.message.includes('honda')
+        )
+      ).toBe(true);
+    });
+
+    it('rejects a Toyota variant referencing a Honda transmission', () => {
+      const result = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        marketVariants: VEHICLE_CATALOG_DATASET.marketVariants.map((v) =>
+          v.id === 'toyota-corolla-nze161-bd'
+            ? {
+                ...v,
+                transmissionIds: ['honda-cvt'],
+                defaultTransmissionId: 'honda-cvt',
+                powertrainCombinations: [
+                  { engineId: 'toyota-1nz-fe', transmissionId: 'honda-cvt' },
+                ],
+              }
+            : v
+        ),
+      });
+      expect(result.valid).toBe(false);
+      expect(
+        result.issues.some(
+          (i) =>
+            i.recordId === 'toyota-corolla-nze161-bd' &&
+            i.message.includes('honda-cvt') &&
+            i.message.includes('honda')
+        )
+      ).toBe(true);
+    });
+
+    it('rejects a Toyota variant referencing a Honda ECU', () => {
+      const result = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        marketVariants: VEHICLE_CATALOG_DATASET.marketVariants.map((v) =>
+          v.id === 'toyota-corolla-nze161-bd'
+            ? {
+                ...v,
+                ecuProfileIds: ['ecu-civic-fc1'],
+              }
+            : v
+        ),
+      });
+      expect(result.valid).toBe(false);
+      expect(
+        result.issues.some(
+          (i) =>
+            i.recordId === 'toyota-corolla-nze161-bd' &&
+            i.message.includes('ecu-civic-fc1') &&
+            i.message.includes('honda')
+        )
+      ).toBe(true);
+    });
+
+    it("rejects a capability profile referencing another variant's ECU and enforces ECU set parity unless documented", () => {
+      const otherVariantEcu = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        capabilityProfiles: VEHICLE_CATALOG_DATASET.capabilityProfiles.map((c) =>
+          c.id === 'cap-corolla-nze161-bd'
+            ? {
+                ...c,
+                ecuProfileIds: ['ecu-corolla-nze161', 'ecu-camry-xv70'],
+              }
+            : c
+        ),
+      });
+      expect(otherVariantEcu.valid).toBe(false);
+      expect(
+        otherVariantEcu.issues.some(
+          (i) =>
+            i.recordId === 'cap-corolla-nze161-bd' &&
+            i.message.includes('ecu-camry-xv70') &&
+            i.message.includes('not associated with parent variant')
+        )
+      ).toBe(true);
+
+      // Variant has two ECUs, capability profile omits one without an exception note -> rejected
+      const mismatchedSetWithoutException = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        marketVariants: VEHICLE_CATALOG_DATASET.marketVariants.map((v) =>
+          v.id === 'toyota-corolla-nze161-bd'
+            ? {
+                ...v,
+                ecuProfileIds: ['ecu-corolla-nze161', 'ecu-corolla-nke165'],
+              }
+            : v
+        ),
+      });
+      expect(mismatchedSetWithoutException.valid).toBe(false);
+      expect(
+        mismatchedSetWithoutException.issues.some(
+          (i) =>
+            i.recordId === 'cap-corolla-nze161-bd' &&
+            i.message.includes('without an ecuSetExceptionNote')
+        )
+      ).toBe(true);
+
+      // Same subset mismatch with explicit ecuSetExceptionNote -> accepted
+      const mismatchedSetWithException = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        marketVariants: VEHICLE_CATALOG_DATASET.marketVariants.map((v) =>
+          v.id === 'toyota-corolla-nze161-bd'
+            ? {
+                ...v,
+                ecuProfileIds: ['ecu-corolla-nze161', 'ecu-corolla-nke165'],
+              }
+            : v
+        ),
+        capabilityProfiles: VEHICLE_CATALOG_DATASET.capabilityProfiles.map((c) =>
+          c.id === 'cap-corolla-nze161-bd'
+            ? {
+                ...c,
+                ecuSetExceptionNote: 'Secondary ECU omitted in generic Mode 01-09 scan scope.',
+              }
+            : c
+        ),
+      });
+      expect(mismatchedSetWithException.valid).toBe(true);
+    });
+
+    it('validates individual engine/transmission combinations beyond hybrid vs non-hybrid', () => {
+      // Same manufacturer (Toyota), both non-hybrid petrol engines, but Super CVT-i compatibleEngineIds excludes 1TR-FE-style separate engine
+      const extraToyotaEngine = {
+        id: 'toyota-2zr-fe-test',
+        manufacturerId: 'toyota',
+        engineCode: '2ZR-FE',
+        displacementCc: 1798,
+        cylinders: 4,
+        aspiration: 'naturally_aspirated' as const,
+        fuelType: 'Petrol' as const,
+        ignitionType: 'spark' as const,
+        emissionsStandard: null,
+        notes: 'Test non-hybrid engine excluded from 1NZ-FE 5MT.',
+      };
+
+      const badIndividualCombo = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        engines: [...VEHICLE_CATALOG_DATASET.engines, extraToyotaEngine],
+        marketVariants: VEHICLE_CATALOG_DATASET.marketVariants.map((v) =>
+          v.id === 'toyota-corolla-nze161-bd'
+            ? {
+                ...v,
+                engineIds: ['toyota-1nz-fe', 'toyota-2zr-fe-test'],
+                powertrainCombinations: [
+                  { engineId: 'toyota-1nz-fe', transmissionId: 'toyota-super-cvti' },
+                  { engineId: 'toyota-1nz-fe', transmissionId: 'toyota-5mt' },
+                  { engineId: 'toyota-2zr-fe-test', transmissionId: 'toyota-5mt' },
+                ],
+              }
+            : v
+        ),
+      });
+      expect(badIndividualCombo.valid).toBe(false);
+      expect(
+        badIndividualCombo.issues.some((i) =>
+          i.message.includes('not compatible with individual engine "toyota-2zr-fe-test"')
+        )
+      ).toBe(true);
+
+      // Also reject incompatible hybrid/non-hybrid pairing even if transmission.compatibleEngineIds were omitted
+      const badHybridClassification = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        transmissions: VEHICLE_CATALOG_DATASET.transmissions.map((t) =>
+          t.id === 'toyota-ecvt' ? { ...t, compatibleEngineIds: undefined } : t
+        ),
+        marketVariants: VEHICLE_CATALOG_DATASET.marketVariants.map((v) =>
+          v.id === 'toyota-corolla-nze161-bd'
+            ? {
+                ...v,
+                transmissionIds: ['toyota-ecvt'],
+                defaultTransmissionId: 'toyota-ecvt',
+                powertrainCombinations: [
+                  { engineId: 'toyota-1nz-fe', transmissionId: 'toyota-ecvt' },
+                ],
+              }
+            : v
+        ),
+      });
+      expect(badHybridClassification.valid).toBe(false);
+      expect(
+        badHybridClassification.issues.some((i) =>
+          i.message.includes('cannot pair with hybrid e-CVT transmission')
+        )
+      ).toBe(true);
+    });
+
+    it('rejects duplicate market variant records sharing market, generation, chassis, and powertrain even with distinct IDs', () => {
+      const originalVariant = VEHICLE_CATALOG_DATASET.marketVariants[0];
+      const originalCap = VEHICLE_CATALOG_DATASET.capabilityProfiles.find(
+        (c) => c.id === originalVariant.capabilityProfileId
+      )!;
+
+      const duplicateIdentityResult = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        capabilityProfiles: [
+          ...VEHICLE_CATALOG_DATASET.capabilityProfiles,
+          {
+            ...originalCap,
+            id: 'cap-corolla-nze161-bd-copy',
+            variantId: 'toyota-corolla-nze161-bd-copy',
+          },
+        ],
+        marketVariants: [
+          ...VEHICLE_CATALOG_DATASET.marketVariants,
+          {
+            ...originalVariant,
+            id: 'toyota-corolla-nze161-bd-copy',
+            capabilityProfileId: 'cap-corolla-nze161-bd-copy',
+          },
+        ],
+      });
+      expect(duplicateIdentityResult.valid).toBe(false);
+      expect(
+        duplicateIdentityResult.issues.some((i) =>
+          i.message.includes('Duplicate vehicle identity/powertrain configuration')
+        )
+      ).toBe(true);
+    });
+
+    it('rejects partially_verified claims without vehicle_specific evidence and separates standards_level evidence', () => {
+      // 1. Standards-level evidence cannot claim vehicle_specific source or partially_verified status
+      expect(() =>
+        CompatibilityEvidenceRecordSchema.parse({
+          id: 'ev-bad-standards-as-vehicle',
+          sourceName: 'ISO 15031-5 Standard',
+          sourceUrl: 'https://example.org/iso15031',
+          sourceType: 'iso_sae_standard',
+          evidenceScope: 'vehicle_specific',
+          dateChecked: '2026-12-01',
+          verificationStatus: 'partially_verified',
+          supportedClaim: 'Improperly marks ISO standard as vehicle-specific.',
+          notes: null,
+        })
+      ).toThrow();
+
+      expect(() =>
+        CompatibilityEvidenceRecordSchema.parse({
+          id: 'ev-bad-field-as-standards',
+          sourceName: 'Bench Log',
+          sourceUrl: null,
+          sourceType: 'field_observation',
+          evidenceScope: 'standards_level',
+          dateChecked: '2026-12-01',
+          verificationStatus: 'unverified',
+          supportedClaim: 'Field observation misplaced under standards_level.',
+          notes: null,
+        })
+      ).toThrow();
+
+      // 2. Capability profile claiming partially_verified backed only by standards_level / simulation evidence must fail
+      const unbackedPartial = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        capabilityProfiles: VEHICLE_CATALOG_DATASET.capabilityProfiles.map((c) =>
+          c.id === 'cap-corolla-nze161-bd'
+            ? {
+                ...c,
+                compatibilityStatus: 'partially_verified',
+                evidenceIds: ['ev-internal-sim-fixture', 'ev-sae-j1979-baseline'],
+              }
+            : c
+        ),
+      });
+      expect(unbackedPartial.valid).toBe(false);
+      expect(
+        unbackedPartial.issues.some((i) =>
+          i.message.includes('claims "partially_verified" without vehicle-specific evidence')
+        )
+      ).toBe(true);
+
+      // 3. Individual system claiming partially_verified without vehicle-specific evidence also fails
+      const unbackedSystemPartial = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        capabilityProfiles: VEHICLE_CATALOG_DATASET.capabilityProfiles.map((c) =>
+          c.id === 'cap-corolla-nze161-bd'
+            ? {
+                ...c,
+                supportedSystems: c.supportedSystems.map((s) =>
+                  s.system === 'powertrain_ecm' ? { ...s, status: 'partially_verified' } : s
+                ),
+              }
+            : c
+        ),
+      });
+      expect(unbackedSystemPartial.valid).toBe(false);
+      expect(
+        unbackedSystemPartial.issues.some((i) =>
+          i.message.includes('system "powertrain_ecm" claims "partially_verified"')
+        )
+      ).toBe(true);
+
+      // 4. Proper vehicle_specific evidence backs partially_verified cleanly
+      const properlyBackedPartial = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        evidence: [
+          ...VEHICLE_CATALOG_DATASET.evidence,
+          {
+            id: 'ev-nze161-bench-check',
+            sourceName: 'NZE161 Bench ECU Capture',
+            sourceUrl: null,
+            sourceType: 'field_observation',
+            evidenceScope: 'vehicle_specific',
+            dateChecked: '2026-12-01',
+            verificationStatus: 'partially_verified',
+            supportedClaim: 'Confirmed Mode 01/03 on one NZE161-1048219 ECM.',
+            notes: null,
+          },
+        ],
+        capabilityProfiles: VEHICLE_CATALOG_DATASET.capabilityProfiles.map((c) =>
+          c.id === 'cap-corolla-nze161-bd'
+            ? {
+                ...c,
+                compatibilityStatus: 'partially_verified',
+                evidenceIds: ['ev-nze161-bench-check', 'ev-jdm-frame-convention'],
+              }
+            : c
+        ),
+      });
+      expect(properlyBackedPartial.valid).toBe(true);
     });
   });
 });
