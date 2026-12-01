@@ -168,12 +168,12 @@ export interface DtcParseResult {
 export function parseDtcResponse(
   mode: '03' | '07' | '0A',
   rawHex: string,
-  sourceEcu = '7E8 (Engine Control Module)',
-  format: DtcProtocolFormat = 'iso15765_count'
+  sourceEcu: string,
+  format: DtcProtocolFormat
 ): DtcParseResult {
   const cleaned = rawHex.trim().replace(/\s+/g, ' ').toUpperCase();
 
-  if (format === 'unsupported' || format === 'unknown') {
+  if (!format || format === 'unsupported' || format === 'unknown') {
     const tokens = cleaned ? cleaned.split(' ') : [];
     const bytes = tokens.every((t) => /^[0-9A-F]{2}$/.test(t))
       ? tokens.map((t) => parseInt(t, 16))

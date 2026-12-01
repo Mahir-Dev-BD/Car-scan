@@ -53,253 +53,281 @@ export async function runFullDiagnosticScan(
   const mode09RawResponses: string[] = [];
   const mode09RawDetails: Mode09RawResponseRecord[] = [];
 
-  const vinReq = await adapter.sendRequest({
+  let standardVin: string | null = null;
+  let ecuReportedIdentifier: string | null = null;
+  let identifierStatus: VehicleInfoData['identifierStatus'] = 'not_queried';
+  let identifierValidationError: string | undefined;
+
+  let calibrationId: string | null = null;
+  let calibrationIds: string[] = [];
+  let calibrationIdStatus: CalibrationIdStatus = 'not_queried';
+  let calibrationIdNote: string | undefined;
+
+  let shouldRequestPid02 = false;
+  let shouldRequestPid04 = false;
+
+  const mode09Pid00Res = await adapter.sendRequest({
     mode: '09',
-    pid: '02',
-    rawCommand: '09 02',
+    pid: '00',
+    rawCommand: '09 00',
     timeoutMs: 1500,
   });
 
-  let standardVin: string | null = null;
-  let ecuReportedIdentifier: string | null = null;
-  let identifierStatus: VehicleInfoData['identifierStatus'] = 'error';
-  let identifierValidationError: string | undefined;
-  let mode09ServiceUnsupported = !vehicle.capabilities.supportedServices.includes('09');
-
-  if (vinReq.status === 'timeout') {
+  if (mode09Pid00Res.status === 'timeout') {
     hasErrors = true;
     rawExchanges.push({
       id: makeExchangeId(),
-      timestamp: vinReq.receivedAt,
+      timestamp: mode09Pid00Res.receivedAt,
       mode: '09',
-      pidOrSubfunction: '02',
-      requestHex: vinReq.requestHex,
+      pidOrSubfunction: '00',
+      requestHex: mode09Pid00Res.requestHex,
       responseHex: 'TIMEOUT',
       quality: 'timeout',
-      durationMs: vinReq.durationMs,
-      note: vinReq.errorMessage,
+      durationMs: mode09Pid00Res.durationMs,
+      note: mode09Pid00Res.errorMessage,
     });
     mode09RawDetails.push({
-      pid: '02',
-      requestHex: vinReq.requestHex,
+      pid: '00',
+      requestHex: mode09Pid00Res.requestHex,
       responseHex: 'TIMEOUT',
       quality: 'timeout',
       source: 'no_response',
     });
     identifierStatus = 'error';
     identifierValidationError =
-      vinReq.errorMessage ?? 'Mode 09 PID 02 communication timeout';
+      mode09Pid00Res.errorMessage ?? 'Mode 09 PID 00 communication timeout';
+    calibrationIdStatus = 'error';
+    calibrationIdNote =
+      mode09Pid00Res.errorMessage ?? 'Mode 09 PID 00 communication timeout';
   } else {
-    const decoded09 = decodeMode09VinResponse(vinReq.rawHex);
-    const exchangeQuality =
-      vinReq.status === 'malformed' ? 'malformed' : decoded09.quality;
-
-    if (
-      vinReq.status === 'malformed' ||
-      decoded09.quality === 'malformed' ||
-      decoded09.quality === 'ecu_error' ||
-      (vinReq.status === 'ok' && decoded09.identifierStatus === 'invalid_vin_format')
-    ) {
-      hasErrors = true;
-    }
-
-    if (decoded09.rawHex === '7F 09 11') {
-      mode09ServiceUnsupported = true;
-    }
+    const pid00Decoded = decodeMode09SupportedPidsBitmask(mode09Pid00Res.rawHex);
+    const pid00Quality =
+      mode09Pid00Res.status === 'malformed' ? 'malformed' : pid00Decoded.quality;
 
     rawExchanges.push({
       id: makeExchangeId(),
-      timestamp: vinReq.receivedAt,
+      timestamp: mode09Pid00Res.receivedAt,
       mode: '09',
-      pidOrSubfunction: '02',
-      requestHex: vinReq.requestHex,
-      responseHex: vinReq.rawHex || vinReq.status.toUpperCase(),
-      quality: exchangeQuality,
-      durationMs: vinReq.durationMs,
-      note:
-        decoded09.classificationNote ?? decoded09.errorReason ?? vinReq.errorMessage,
+      pidOrSubfunction: '00',
+      requestHex: mode09Pid00Res.requestHex,
+      responseHex: mode09Pid00Res.rawHex || mode09Pid00Res.status.toUpperCase(),
+      quality: pid00Quality,
+      durationMs: mode09Pid00Res.durationMs,
+      note: pid00Decoded.errorReason ?? mode09Pid00Res.errorMessage,
     });
 
-    if (vinReq.rawHex) {
-      mode09RawResponses.push(vinReq.rawHex);
+    if (mode09Pid00Res.rawHex) {
+      mode09RawResponses.push(mode09Pid00Res.rawHex);
     }
     mode09RawDetails.push({
-      pid: '02',
-      requestHex: vinReq.requestHex,
-      responseHex: vinReq.rawHex || vinReq.status.toUpperCase(),
-      quality: exchangeQuality,
-      source: vinReq.rawHex ? 'ecu_response' : 'no_response',
-    });
-
-    standardVin = decoded09.standardVin;
-    ecuReportedIdentifier = decoded09.ecuReportedIdentifier;
-    identifierStatus = decoded09.identifierStatus;
-    identifierValidationError = decoded09.classificationNote ?? decoded09.errorReason;
-  }
-
-  let calibrationId: string | null = null;
-  let calibrationIdStatus: CalibrationIdStatus = 'unavailable';
-  let calibrationIdNote: string | undefined;
-
-  if (mode09ServiceUnsupported) {
-    calibrationId = null;
-    calibrationIdStatus = 'unavailable';
-    calibrationIdNote =
-      'Calibration ID unavailable (Mode 09 not supported by vehicle profile or ECU)';
-  } else {
-    let shouldRequestPid04 = true;
-    const mode09Pid00Res = await adapter.sendRequest({
-      mode: '09',
       pid: '00',
-      rawCommand: '09 00',
-      timeoutMs: 1500,
+      requestHex: mode09Pid00Res.requestHex,
+      responseHex: mode09Pid00Res.rawHex || mode09Pid00Res.status.toUpperCase(),
+      quality: pid00Quality,
+      source: mode09Pid00Res.rawHex ? 'ecu_response' : 'no_response',
     });
 
-    if (mode09Pid00Res.status === 'timeout') {
+    if (mode09Pid00Res.status === 'malformed' || pid00Decoded.status === 'malformed') {
       hasErrors = true;
-      rawExchanges.push({
-        id: makeExchangeId(),
-        timestamp: mode09Pid00Res.receivedAt,
-        mode: '09',
-        pidOrSubfunction: '00',
-        requestHex: mode09Pid00Res.requestHex,
-        responseHex: 'TIMEOUT',
-        quality: 'timeout',
-        durationMs: mode09Pid00Res.durationMs,
-        note: mode09Pid00Res.errorMessage,
-      });
-      mode09RawDetails.push({
-        pid: '00',
-        requestHex: mode09Pid00Res.requestHex,
-        responseHex: 'TIMEOUT',
-        quality: 'timeout',
-        source: 'no_response',
-      });
-      shouldRequestPid04 = false;
-      calibrationIdStatus = 'error';
+      identifierStatus = 'error';
+      identifierValidationError =
+        pid00Decoded.errorReason ?? 'Malformed Mode 09 PID 00 response';
+      calibrationIdStatus = 'malformed';
       calibrationIdNote =
-        mode09Pid00Res.errorMessage ?? 'Mode 09 PID 00 communication timeout';
-    } else {
-      const pid00Decoded = decodeMode09SupportedPidsBitmask(mode09Pid00Res.rawHex);
-      const pid00Quality =
-        mode09Pid00Res.status === 'malformed' ? 'malformed' : pid00Decoded.quality;
-
-      rawExchanges.push({
-        id: makeExchangeId(),
-        timestamp: mode09Pid00Res.receivedAt,
-        mode: '09',
-        pidOrSubfunction: '00',
-        requestHex: mode09Pid00Res.requestHex,
-        responseHex:
-          mode09Pid00Res.rawHex || mode09Pid00Res.status.toUpperCase(),
-        quality: pid00Quality,
-        durationMs: mode09Pid00Res.durationMs,
-        note: pid00Decoded.errorReason ?? mode09Pid00Res.errorMessage,
-      });
-
-      if (mode09Pid00Res.rawHex) {
-        mode09RawResponses.push(mode09Pid00Res.rawHex);
+        pid00Decoded.errorReason ?? 'Malformed Mode 09 PID 00 response';
+    } else if (
+      pid00Decoded.status === 'unsupported_service' ||
+      pid00Decoded.status === 'unsupported_pid'
+    ) {
+      // Do not issue unnecessary Mode 09 PID 02 / 04 requests after unsupported response
+      identifierStatus = 'unsupported';
+      identifierValidationError = pid00Decoded.errorReason;
+      calibrationIdStatus = 'unsupported';
+      calibrationIdNote = pid00Decoded.errorReason;
+    } else if (pid00Decoded.status === 'unavailable') {
+      if (pid00Quality === 'ecu_error') {
+        hasErrors = true;
       }
-      mode09RawDetails.push({
-        pid: '00',
-        requestHex: mode09Pid00Res.requestHex,
-        responseHex:
-          mode09Pid00Res.rawHex || mode09Pid00Res.status.toUpperCase(),
-        quality: pid00Quality,
-        source: mode09Pid00Res.rawHex ? 'ecu_response' : 'no_response',
-      });
+      identifierStatus = 'error';
+      identifierValidationError = pid00Decoded.errorReason;
+      calibrationIdStatus = 'unavailable';
+      calibrationIdNote = pid00Decoded.errorReason;
+    } else if (pid00Decoded.status === 'ecu_error') {
+      hasErrors = true;
+      identifierStatus = 'error';
+      identifierValidationError = pid00Decoded.errorReason;
+      calibrationIdStatus = 'error';
+      calibrationIdNote = pid00Decoded.errorReason;
+    } else {
+      shouldRequestPid02 = pid00Decoded.supportedPids.includes('02');
+      shouldRequestPid04 = pid00Decoded.supportedPids.includes('04');
 
-      if (pid00Decoded.rawHex === '7F 09 11') {
-        shouldRequestPid04 = false;
-        calibrationId = null;
-        calibrationIdStatus = 'unavailable';
-        calibrationIdNote =
-          'Calibration ID unavailable (ECU reported Mode 09 unsupported)';
-      } else if (pid00Decoded.ok && !pid00Decoded.supportedPids.includes('04')) {
-        shouldRequestPid04 = false;
-        calibrationId = null;
+      if (!shouldRequestPid02) {
+        identifierStatus = 'unsupported';
+        identifierValidationError =
+          'Mode 09 PID 02 not advertised in Mode 09 PID 00 bitmask';
+      }
+      if (!shouldRequestPid04) {
         calibrationIdStatus = 'unsupported';
         calibrationIdNote =
           'Calibration ID unavailable (Mode 09 PID 04 not advertised in Mode 09 PID 00 bitmask)';
       }
     }
+  }
 
-    if (shouldRequestPid04) {
-      const calRes = await adapter.sendRequest({
+  if (shouldRequestPid02) {
+    const vinReq = await adapter.sendRequest({
+      mode: '09',
+      pid: '02',
+      rawCommand: '09 02',
+      timeoutMs: 1500,
+    });
+
+    if (vinReq.status === 'timeout') {
+      hasErrors = true;
+      rawExchanges.push({
+        id: makeExchangeId(),
+        timestamp: vinReq.receivedAt,
         mode: '09',
-        pid: '04',
-        rawCommand: '09 04',
-        timeoutMs: 1500,
+        pidOrSubfunction: '02',
+        requestHex: vinReq.requestHex,
+        responseHex: 'TIMEOUT',
+        quality: 'timeout',
+        durationMs: vinReq.durationMs,
+        note: vinReq.errorMessage,
+      });
+      mode09RawDetails.push({
+        pid: '02',
+        requestHex: vinReq.requestHex,
+        responseHex: 'TIMEOUT',
+        quality: 'timeout',
+        source: 'no_response',
+      });
+      identifierStatus = 'error';
+      identifierValidationError =
+        vinReq.errorMessage ?? 'Mode 09 PID 02 communication timeout';
+    } else {
+      const decoded09 = decodeMode09VinResponse(vinReq.rawHex);
+      const exchangeQuality =
+        vinReq.status === 'malformed' ? 'malformed' : decoded09.quality;
+
+      if (
+        vinReq.status === 'malformed' ||
+        decoded09.quality === 'malformed' ||
+        decoded09.quality === 'ecu_error' ||
+        (vinReq.status === 'ok' && decoded09.identifierStatus === 'invalid_vin_format')
+      ) {
+        hasErrors = true;
+      }
+
+      rawExchanges.push({
+        id: makeExchangeId(),
+        timestamp: vinReq.receivedAt,
+        mode: '09',
+        pidOrSubfunction: '02',
+        requestHex: vinReq.requestHex,
+        responseHex: vinReq.rawHex || vinReq.status.toUpperCase(),
+        quality: exchangeQuality,
+        durationMs: vinReq.durationMs,
+        note:
+          decoded09.classificationNote ?? decoded09.errorReason ?? vinReq.errorMessage,
       });
 
-      if (calRes.status === 'timeout') {
-        hasErrors = true;
-        rawExchanges.push({
-          id: makeExchangeId(),
-          timestamp: calRes.receivedAt,
-          mode: '09',
-          pidOrSubfunction: '04',
-          requestHex: calRes.requestHex,
-          responseHex: 'TIMEOUT',
-          quality: 'timeout',
-          durationMs: calRes.durationMs,
-          note: calRes.errorMessage,
-        });
-        mode09RawDetails.push({
-          pid: '04',
-          requestHex: calRes.requestHex,
-          responseHex: 'TIMEOUT',
-          quality: 'timeout',
-          source: 'no_response',
-        });
-        calibrationId = null;
-        calibrationIdStatus = 'error';
-        calibrationIdNote =
-          calRes.errorMessage ?? 'Mode 09 PID 04 communication timeout';
-      } else {
-        const decodedCal = decodeMode09CalibrationIdResponse(calRes.rawHex);
-        const calQuality =
-          calRes.status === 'malformed' ? 'malformed' : decodedCal.quality;
-
-        if (
-          calRes.status === 'malformed' ||
-          decodedCal.quality === 'malformed' ||
-          decodedCal.quality === 'ecu_error'
-        ) {
-          hasErrors = true;
-        }
-
-        rawExchanges.push({
-          id: makeExchangeId(),
-          timestamp: calRes.receivedAt,
-          mode: '09',
-          pidOrSubfunction: '04',
-          requestHex: calRes.requestHex,
-          responseHex: calRes.rawHex || calRes.status.toUpperCase(),
-          quality: calQuality,
-          durationMs: calRes.durationMs,
-          note: decodedCal.errorReason ?? calRes.errorMessage,
-        });
-
-        if (calRes.rawHex) {
-          mode09RawResponses.push(calRes.rawHex);
-        }
-        mode09RawDetails.push({
-          pid: '04',
-          requestHex: calRes.requestHex,
-          responseHex: calRes.rawHex || calRes.status.toUpperCase(),
-          quality: calQuality,
-          source: calRes.rawHex ? 'ecu_response' : 'no_response',
-        });
-
-        calibrationId = decodedCal.calibrationId;
-        calibrationIdStatus = decodedCal.calibrationIdStatus;
-        calibrationIdNote =
-          decodedCal.errorReason ??
-          (decodedCal.calibrationId === null
-            ? 'Calibration ID unavailable from Mode 09 PID 04 response'
-            : undefined);
+      if (vinReq.rawHex) {
+        mode09RawResponses.push(vinReq.rawHex);
       }
+      mode09RawDetails.push({
+        pid: '02',
+        requestHex: vinReq.requestHex,
+        responseHex: vinReq.rawHex || vinReq.status.toUpperCase(),
+        quality: exchangeQuality,
+        source: vinReq.rawHex ? 'ecu_response' : 'no_response',
+      });
+
+      standardVin = decoded09.standardVin;
+      ecuReportedIdentifier = decoded09.ecuReportedIdentifier;
+      identifierStatus = decoded09.identifierStatus;
+      identifierValidationError = decoded09.classificationNote ?? decoded09.errorReason;
+    }
+  }
+
+  if (shouldRequestPid04) {
+    const calRes = await adapter.sendRequest({
+      mode: '09',
+      pid: '04',
+      rawCommand: '09 04',
+      timeoutMs: 1500,
+    });
+
+    if (calRes.status === 'timeout') {
+      hasErrors = true;
+      rawExchanges.push({
+        id: makeExchangeId(),
+        timestamp: calRes.receivedAt,
+        mode: '09',
+        pidOrSubfunction: '04',
+        requestHex: calRes.requestHex,
+        responseHex: 'TIMEOUT',
+        quality: 'timeout',
+        durationMs: calRes.durationMs,
+        note: calRes.errorMessage,
+      });
+      mode09RawDetails.push({
+        pid: '04',
+        requestHex: calRes.requestHex,
+        responseHex: 'TIMEOUT',
+        quality: 'timeout',
+        source: 'no_response',
+      });
+      calibrationId = null;
+      calibrationIds = [];
+      calibrationIdStatus = 'error';
+      calibrationIdNote =
+        calRes.errorMessage ?? 'Mode 09 PID 04 communication timeout';
+    } else {
+      const decodedCal = decodeMode09CalibrationIdResponse(calRes.rawHex);
+      const calQuality =
+        calRes.status === 'malformed' ? 'malformed' : decodedCal.quality;
+
+      if (
+        calRes.status === 'malformed' ||
+        decodedCal.quality === 'malformed' ||
+        decodedCal.quality === 'ecu_error'
+      ) {
+        hasErrors = true;
+      }
+
+      rawExchanges.push({
+        id: makeExchangeId(),
+        timestamp: calRes.receivedAt,
+        mode: '09',
+        pidOrSubfunction: '04',
+        requestHex: calRes.requestHex,
+        responseHex: calRes.rawHex || calRes.status.toUpperCase(),
+        quality: calQuality,
+        durationMs: calRes.durationMs,
+        note: decodedCal.errorReason ?? calRes.errorMessage,
+      });
+
+      if (calRes.rawHex) {
+        mode09RawResponses.push(calRes.rawHex);
+      }
+      mode09RawDetails.push({
+        pid: '04',
+        requestHex: calRes.requestHex,
+        responseHex: calRes.rawHex || calRes.status.toUpperCase(),
+        quality: calQuality,
+        source: calRes.rawHex ? 'ecu_response' : 'no_response',
+      });
+
+      calibrationId = decodedCal.calibrationId;
+      calibrationIds = decodedCal.calibrationIds;
+      calibrationIdStatus = decodedCal.calibrationIdStatus;
+      calibrationIdNote =
+        decodedCal.errorReason ??
+        (decodedCal.calibrationId === null
+          ? 'Calibration ID unavailable from Mode 09 PID 04 response'
+          : undefined);
     }
   }
 
@@ -309,6 +337,7 @@ export async function runFullDiagnosticScan(
     identifierStatus,
     identifierValidationError,
     calibrationId,
+    calibrationIds,
     calibrationIdStatus,
     calibrationIdNote,
     ecuName: vehicle.capabilities.ecuName,

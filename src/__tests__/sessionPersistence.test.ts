@@ -210,12 +210,16 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
       };
     }
 
-    // Adapter returns custom CALID ("CUSTOM-CAL-999") distinct from vehicle.capabilities.sampleCalibrationId
-    const customCalHex =
-      '49 04 01 ' +
-      Array.from('CUSTOM-CAL-999')
-        .map((ch) => ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
-        .join(' ');
+    const encodeCalId16 = (cal: string) =>
+      Array.from({ length: 16 }, (_, idx) =>
+        (idx < cal.length ? cal.charCodeAt(idx) : 0x00)
+          .toString(16)
+          .toUpperCase()
+          .padStart(2, '0')
+      ).join(' ');
+
+    // Adapter returns custom multi-CALID ("CUSTOM-CAL-999", "TCU-CAL-888") distinct from vehicle.capabilities.sampleCalibrationId
+    const customCalHex = `49 04 02 ${encodeCalId16('CUSTOM-CAL-999')} ${encodeCalId16('TCU-CAL-888')}`;
 
     const customCalAdapter = makeMockAdapter('ISO 15765-4 CAN (11-bit, 500 kbps)', (req) => {
       if (req.mode === '09' && req.pid === '02') {
@@ -237,16 +241,123 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
       corolla,
       'Custom CALID Verification'
     );
-    expect(customCalSession.vehicleInfo?.calibrationId).toBe('CUSTOM-CAL-999');
+    expect(customCalSession.vehicleInfo?.calibrationId).toBe('CUSTOM-CAL-999, TCU-CAL-888');
+    expect(customCalSession.vehicleInfo?.calibrationIds).toEqual(['CUSTOM-CAL-999', 'TCU-CAL-888']);
     expect(customCalSession.vehicleInfo?.calibrationId).not.toBe(
       corolla.capabilities.sampleCalibrationId
     );
     expect(customCalSession.vehicleInfo?.calibrationIdStatus).toBe('valid');
 
-    // Unsupported protocol + Mode 09 PID 04 unsupported
+    // Mode 09 PID 00 returning 7F 09 11 (unsupported service) skips PID 02 & 04 completely
+    const m09UnsupportedRequests: string[] = [];
+    const mode09UnsupportedAdapter = makeMockAdapter('ISO 9141-2', (req) => {
+      if (req.mode === '09') {
+        m09UnsupportedRequests.push(req.pid ?? '');
+        return '7F 09 11';
+      }
+      if (req.mode === '01' && req.pid === '00') return '41 00 80 00 00 00';
+      if (req.mode === '01' && req.pid === '01') return '41 01 00 07 E5 00';
+      if (req.mode === '01') return '7F 01 12';
+      if (req.mode === '03') return '43 03 01 01 71';
+      if (req.mode === '07') return '47 00 00';
+      if (req.mode === '0A') return '4A 00 00';
+      return 'NO DATA';
+    });
+
+    const { session: iso9141Session } = await runFullDiagnosticScan(
+      mode09UnsupportedAdapter,
+      corolla,
+      'Mode 09 Unsupported Service + ISO 9141-2 DTC Format'
+    );
+    expect(m09UnsupportedRequests).toEqual(['00']); // Did not query 09 02 or 09 04
+    expect(iso9141Session.vehicleInfo?.identifierStatus).toBe('unsupported');
+    expect(iso9141Session.vehicleInfo?.calibrationIdStatus).toBe('unsupported');
+    expect(iso9141Session.status).toBe('completed');
+    expect(iso9141Session.dtcs.map((d) => d.code)).toEqual(['P0301', 'P0171']);
+
+    // Mode 09 PID 00 returning 7F 09 12 (unsupported PID) also skips PID 02 & 04
+    const m09Pid12Requests: string[] = [];
+    const mode09Pid12Adapter = makeMockAdapter('ISO 15765-4 CAN (11-bit, 500 kbps)', (req) => {
+      if (req.mode === '09') {
+        m09Pid12Requests.push(req.pid ?? '');
+        return '7F 09 12';
+      }
+      if (req.mode === '01' && req.pid === '00') return '41 00 80 00 00 00';
+      if (req.mode === '01' && req.pid === '01') return '41 01 00 07 E5 00';
+      if (req.mode === '01') return '7F 01 12';
+      if (req.mode === '03') return '43 00 00 00';
+      if (req.mode === '07') return '47 00 00 00';
+      if (req.mode === '0A') return '4A 00 00 00';
+      return 'NO DATA';
+    });
+    const { session: m09Pid12Session } = await runFullDiagnosticScan(
+      mode09Pid12Adapter,
+      corolla,
+      'Mode 09 PID 00 Unsupported PID'
+    );
+    expect(m09Pid12Requests).toEqual(['00']);
+    expect(m09Pid12Session.vehicleInfo?.identifierStatus).toBe('unsupported');
+    expect(m09Pid12Session.vehicleInfo?.calibrationIdStatus).toBe('unsupported');
+    expect(m09Pid12Session.status).toBe('completed');
+
+    // Mode 09 PID 00 returning 7F 09 22 (conditions not correct / unavailable) preserves error status and skips PID 02/04
+    const m09UnavailableRequests: string[] = [];
+    const mode09UnavailableAdapter = makeMockAdapter('ISO 15765-4 CAN (11-bit, 500 kbps)', (req) => {
+      if (req.mode === '09') {
+        m09UnavailableRequests.push(req.pid ?? '');
+        return '7F 09 22';
+      }
+      if (req.mode === '01' && req.pid === '00') return '41 00 80 00 00 00';
+      if (req.mode === '01' && req.pid === '01') return '41 01 00 07 E5 00';
+      if (req.mode === '01') return '7F 01 12';
+      if (req.mode === '03') return '43 00 00 00';
+      if (req.mode === '07') return '47 00 00 00';
+      if (req.mode === '0A') return '4A 00 00 00';
+      return 'NO DATA';
+    });
+    const { session: m09UnavailableSession } = await runFullDiagnosticScan(
+      mode09UnavailableAdapter,
+      corolla,
+      'Mode 09 PID 00 Unavailable'
+    );
+    expect(m09UnavailableRequests).toEqual(['00']);
+    expect(m09UnavailableSession.vehicleInfo?.identifierStatus).toBe('error');
+    expect(m09UnavailableSession.vehicleInfo?.calibrationIdStatus).toBe('unavailable');
+    expect(m09UnavailableSession.status).toBe('partial_errors');
+
+    // Mode 09 PID 00 returning NO DATA (unavailable without ECU error) also skips PID 02/04
+    const m09NoDataRequests: string[] = [];
+    const mode09NoDataAdapter = makeMockAdapter('ISO 15765-4 CAN (11-bit, 500 kbps)', (req) => {
+      if (req.mode === '09') {
+        m09NoDataRequests.push(req.pid ?? '');
+        return 'NO DATA';
+      }
+      if (req.mode === '01' && req.pid === '00') return '41 00 80 00 00 00';
+      if (req.mode === '01' && req.pid === '01') return '41 01 00 07 E5 00';
+      if (req.mode === '01') return '7F 01 12';
+      if (req.mode === '03') return '43 00 00 00';
+      if (req.mode === '07') return '47 00 00 00';
+      if (req.mode === '0A') return '4A 00 00 00';
+      return 'NO DATA';
+    });
+    const { session: m09NoDataSession } = await runFullDiagnosticScan(
+      mode09NoDataAdapter,
+      corolla,
+      'Mode 09 PID 00 NO DATA'
+    );
+    expect(m09NoDataRequests).toEqual(['00']);
+    expect(m09NoDataSession.vehicleInfo?.identifierStatus).toBe('error');
+    expect(m09NoDataSession.vehicleInfo?.calibrationIdStatus).toBe('unavailable');
+    expect(m09NoDataSession.status).toBe('completed');
+
+    // Partial Mode 09 bitmask (PID 02 only) + unsupported DTC protocol ('JOBD-Proprietary')
+    const partialRequests: string[] = [];
     const unsupportedAdapter = makeMockAdapter('JOBD-Proprietary', (req) => {
-      if (req.mode === '09' && req.pid === '02') return '7F 09 12';
-      if (req.mode === '09' && req.pid === '00') return '49 00 01 40 00 00 00'; // only PID 02 supported
+      if (req.mode === '09') {
+        partialRequests.push(req.pid ?? '');
+        if (req.pid === '00') return '49 00 01 40 00 00 00'; // only PID 02 supported
+        if (req.pid === '02') return '7F 09 12';
+      }
       if (req.mode === '01' && req.pid === '00') return '41 00 80 00 00 00';
       if (req.mode === '01' && req.pid === '01') return '41 01 00 07 E5 00';
       if (req.mode === '01') return '7F 01 12';
@@ -261,7 +372,9 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
       corolla,
       'Unsupported Protocol Verification'
     );
+    expect(partialRequests).toEqual(['00', '02']); // Never requested 09 04
     expect(unsupportedSession.vehicleInfo?.calibrationId).toBeNull();
+    expect(unsupportedSession.vehicleInfo?.calibrationIds).toEqual([]);
     expect(unsupportedSession.vehicleInfo?.calibrationIdStatus).toBe('unsupported');
     expect(unsupportedSession.dtcs).toEqual([]);
     const dtcExchanges = unsupportedSession.rawExchanges.filter(

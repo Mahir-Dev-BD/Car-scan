@@ -166,109 +166,109 @@ describe('Mode 03 / 07 / 0A DTC response parsing', () => {
   });
 
   it('handles no DTCs (with and without zero padding)', () => {
-    const cleanBare = parseDtcResponse('03', '43 00');
+    const cleanBare = parseDtcResponse('03', '43 00', 'ECU', 'iso15765_count');
     expect(cleanBare.quality).toBe('valid');
     expect(cleanBare.declaredCount).toBe(0);
     expect(cleanBare.dtcs).toEqual([]);
     expect(cleanBare.rawBytes).toEqual([0x43, 0x00]);
 
-    const cleanPadded = parseDtcResponse('03', '43 00 00 00');
+    const cleanPadded = parseDtcResponse('03', '43 00 00 00', 'ECU', 'iso15765_count');
     expect(cleanPadded.quality).toBe('valid');
     expect(cleanPadded.declaredCount).toBe(0);
     expect(cleanPadded.dtcs).toEqual([]);
     expect(cleanPadded.rawBytes).toEqual([0x43, 0x00, 0x00, 0x00]);
 
-    expect(parseDtcResponse('07', '47 00 00 00').quality).toBe('valid');
-    expect(parseDtcResponse('0A', '4A 00 00 00').quality).toBe('valid');
+    expect(parseDtcResponse('07', '47 00 00 00', 'ECU', 'iso15765_count').quality).toBe('valid');
+    expect(parseDtcResponse('0A', '4A 00 00 00', 'ECU', 'iso15765_count').quality).toBe('valid');
   });
 
   it('handles one DTC, multiple DTCs, and zero-padded trailing bytes', () => {
-    const oneDtc = parseDtcResponse('03', '43 01 03 01');
+    const oneDtc = parseDtcResponse('03', '43 01 03 01', 'ECU', 'iso15765_count');
     expect(oneDtc.quality).toBe('valid');
     expect(oneDtc.declaredCount).toBe(1);
     expect(oneDtc.dtcs.map((d) => d.code)).toEqual(['P0301']);
     expect(oneDtc.dtcs[0].status).toBe('stored');
 
-    const oneDtcPadded = parseDtcResponse('07', '47 01 04 20 00 00');
+    const oneDtcPadded = parseDtcResponse('07', '47 01 04 20 00 00', 'ECU', 'iso15765_count');
     expect(oneDtcPadded.quality).toBe('valid');
     expect(oneDtcPadded.declaredCount).toBe(1);
     expect(oneDtcPadded.dtcs.map((d) => d.code)).toEqual(['P0420']);
     expect(oneDtcPadded.dtcs[0].status).toBe('pending');
     expect(oneDtcPadded.rawBytes).toEqual([0x47, 0x01, 0x04, 0x20, 0x00, 0x00]);
 
-    const multiDtc = parseDtcResponse('03', '43 02 03 01 01 71');
+    const multiDtc = parseDtcResponse('03', '43 02 03 01 01 71', 'ECU', 'iso15765_count');
     expect(multiDtc.quality).toBe('valid');
     expect(multiDtc.declaredCount).toBe(2);
     expect(multiDtc.dtcs.map((d) => d.code)).toEqual(['P0301', 'P0171']);
 
-    const permanent = parseDtcResponse('0A', '4A 01 01 28');
+    const permanent = parseDtcResponse('0A', '4A 01 01 28', 'ECU', 'iso15765_count');
     expect(permanent.quality).toBe('valid');
     expect(permanent.dtcs[0].status).toBe('permanent');
     expect(permanent.dtcs[0].code).toBe('P0128');
   });
 
   it('rejects truncated payloads without inventing or dropping DTCs', () => {
-    const missingCount = parseDtcResponse('03', '43');
+    const missingCount = parseDtcResponse('03', '43', 'ECU', 'iso15765_count');
     expect(missingCount.quality).toBe('malformed');
     expect(missingCount.dtcs).toEqual([]);
     expect(missingCount.rawBytes).toEqual([0x43]);
     expect(missingCount.errorReason).toMatch(/missing DTC count/i);
 
-    const declaredNoPairs = parseDtcResponse('03', '43 01');
+    const declaredNoPairs = parseDtcResponse('03', '43 01', 'ECU', 'iso15765_count');
     expect(declaredNoPairs.quality).toBe('malformed');
     expect(declaredNoPairs.dtcs).toEqual([]);
     expect(declaredNoPairs.errorReason).toMatch(/Truncated DTC payload/i);
 
-    const declaredTwoGotOne = parseDtcResponse('07', '47 02 03 01');
+    const declaredTwoGotOne = parseDtcResponse('07', '47 02 03 01', 'ECU', 'iso15765_count');
     expect(declaredTwoGotOne.quality).toBe('malformed');
     expect(declaredTwoGotOne.dtcs).toEqual([]);
     expect(declaredTwoGotOne.rawBytes).toEqual([0x47, 0x02, 0x03, 0x01]);
   });
 
   it('rejects odd-length payloads and ambiguous non-zero trailing bytes', () => {
-    const oddZeroPad = parseDtcResponse('03', '43 00 00');
+    const oddZeroPad = parseDtcResponse('03', '43 00 00', 'ECU', 'iso15765_count');
     expect(oddZeroPad.quality).toBe('malformed');
     expect(oddZeroPad.dtcs).toEqual([]);
     expect(oddZeroPad.errorReason).toMatch(/Odd-length DTC payload/i);
 
-    const oddPartialDtc = parseDtcResponse('03', '43 01 03');
+    const oddPartialDtc = parseDtcResponse('03', '43 01 03', 'ECU', 'iso15765_count');
     expect(oddPartialDtc.quality).toBe('malformed');
     expect(oddPartialDtc.dtcs).toEqual([]);
 
-    const oddExtraByte = parseDtcResponse('0A', '4A 01 01 28 00');
+    const oddExtraByte = parseDtcResponse('0A', '4A 01 01 28 00', 'ECU', 'iso15765_count');
     expect(oddExtraByte.quality).toBe('malformed');
     expect(oddExtraByte.dtcs).toEqual([]);
 
     // Non-zero bytes beyond declared count (1 declared, 2 pairs supplied) must be rejected
-    const ambiguousExtra = parseDtcResponse('03', '43 01 03 01 01 71');
+    const ambiguousExtra = parseDtcResponse('03', '43 01 03 01 01 71', 'ECU', 'iso15765_count');
     expect(ambiguousExtra.quality).toBe('malformed');
     expect(ambiguousExtra.dtcs).toEqual([]);
     expect(ambiguousExtra.errorReason).toMatch(/Ambiguous DTC payload/i);
 
     // Null 00 00 pair inside declared count must be rejected
-    const nullPairDeclared = parseDtcResponse('03', '43 01 00 00');
+    const nullPairDeclared = parseDtcResponse('03', '43 01 00 00', 'ECU', 'iso15765_count');
     expect(nullPairDeclared.quality).toBe('malformed');
     expect(nullPairDeclared.dtcs).toEqual([]);
   });
 
   it('handles ECU negative responses and unexpected response headers', () => {
-    const negResp = parseDtcResponse('0A', '7F 0A 11');
+    const negResp = parseDtcResponse('0A', '7F 0A 11', 'ECU', 'iso15765_count');
     expect(negResp.quality).toBe('ecu_error');
     expect(negResp.dtcs).toEqual([]);
     expect(negResp.rawBytes).toEqual([0x7f, 0x0a, 0x11]);
     expect(negResp.errorReason).toContain('7F 0A 11');
 
-    const wrongModeHeader = parseDtcResponse('03', '47 01 03 01');
+    const wrongModeHeader = parseDtcResponse('03', '47 01 03 01', 'ECU', 'iso15765_count');
     expect(wrongModeHeader.quality).toBe('malformed');
     expect(wrongModeHeader.dtcs).toEqual([]);
     expect(wrongModeHeader.rawBytes).toEqual([0x47, 0x01, 0x03, 0x01]);
     expect(wrongModeHeader.errorReason).toMatch(/Unexpected DTC response header/i);
 
-    const wrongServiceHeader = parseDtcResponse('07', '41 01 03 01');
+    const wrongServiceHeader = parseDtcResponse('07', '41 01 03 01', 'ECU', 'iso15765_count');
     expect(wrongServiceHeader.quality).toBe('malformed');
     expect(wrongServiceHeader.dtcs).toEqual([]);
 
-    const invalidHex = parseDtcResponse('03', '43 ZZ 01');
+    const invalidHex = parseDtcResponse('03', '43 ZZ 01', 'ECU', 'iso15765_count');
     expect(invalidHex.quality).toBe('malformed');
     expect(invalidHex.dtcs).toEqual([]);
   });
@@ -385,32 +385,137 @@ describe('Mode 09 identifier, calibration ID, and Mode 02 trigger DTC decoding',
     expect(neg.standardVin).toBeNull();
   });
 
-  it('decodes Mode 09 PID 00 bitmask and Mode 09 PID 04 calibration ID responses', () => {
+  it('deliberately classifies Mode 09 PID 00 positive and negative ECU responses', () => {
     const bitmask = decodeMode09SupportedPidsBitmask('49 00 01 50 00 00 00');
     expect(bitmask.ok).toBe(true);
+    expect(bitmask.status).toBe('valid');
+    expect(bitmask.quality).toBe('valid');
     expect(bitmask.supportedPids).toEqual(['02', '04']);
 
-    expect(decodeMode09SupportedPidsBitmask('7F 09 11').quality).toBe('unsupported');
+    const unsupportedService = decodeMode09SupportedPidsBitmask('7F 09 11');
+    expect(unsupportedService.ok).toBe(false);
+    expect(unsupportedService.status).toBe('unsupported_service');
+    expect(unsupportedService.quality).toBe('unsupported');
 
-    // 89663-12J40-SIM with trailing 0x00 padding
-    const calHex = '49 04 01 38 39 36 36 33 2D 31 32 4A 34 30 2D 53 49 4D 00 00';
+    const unsupportedPid12 = decodeMode09SupportedPidsBitmask('7F 09 12');
+    expect(unsupportedPid12.ok).toBe(false);
+    expect(unsupportedPid12.status).toBe('unsupported_pid');
+    expect(unsupportedPid12.quality).toBe('unsupported');
+
+    const unsupportedPid31 = decodeMode09SupportedPidsBitmask('7F 09 31');
+    expect(unsupportedPid31.ok).toBe(false);
+    expect(unsupportedPid31.status).toBe('unsupported_pid');
+    expect(unsupportedPid31.quality).toBe('unsupported');
+
+    const noData = decodeMode09SupportedPidsBitmask('NO DATA');
+    expect(noData.ok).toBe(false);
+    expect(noData.status).toBe('unavailable');
+    expect(noData.quality).toBe('no_data');
+
+    const busyUnavailable = decodeMode09SupportedPidsBitmask('7F 09 22');
+    expect(busyUnavailable.ok).toBe(false);
+    expect(busyUnavailable.status).toBe('unavailable');
+    expect(busyUnavailable.quality).toBe('ecu_error');
+
+    const pendingUnavailable = decodeMode09SupportedPidsBitmask('7F 09 78');
+    expect(pendingUnavailable.ok).toBe(false);
+    expect(pendingUnavailable.status).toBe('unavailable');
+    expect(pendingUnavailable.quality).toBe('ecu_error');
+
+    const otherEcuError = decodeMode09SupportedPidsBitmask('7F 09 10');
+    expect(otherEcuError.ok).toBe(false);
+    expect(otherEcuError.status).toBe('ecu_error');
+    expect(otherEcuError.quality).toBe('ecu_error');
+
+    const truncatedNeg = decodeMode09SupportedPidsBitmask('7F 09');
+    expect(truncatedNeg.ok).toBe(false);
+    expect(truncatedNeg.status).toBe('malformed');
+    expect(truncatedNeg.quality).toBe('malformed');
+
+    const wrongServiceNeg = decodeMode09SupportedPidsBitmask('7F 01 12');
+    expect(wrongServiceNeg.ok).toBe(false);
+    expect(wrongServiceNeg.status).toBe('malformed');
+    expect(wrongServiceNeg.quality).toBe('malformed');
+  });
+
+  it('enforces exact 16-byte record decoding and multi-record validation for Mode 09 PID 04 CALID', () => {
+    const asciiHex16 = (text: string) =>
+      Array.from({ length: 16 }, (_, idx) =>
+        (idx < text.length ? text.charCodeAt(idx) : 0x00)
+          .toString(16)
+          .toUpperCase()
+          .padStart(2, '0')
+      ).join(' ');
+
+    // One valid 16-byte CALID record ("89663-12J40-SIM" + one 0x00 byte = 16 bytes)
+    const calHex = `49 04 01 ${asciiHex16('89663-12J40-SIM')}`;
     const cal = decodeMode09CalibrationIdResponse(calHex);
     expect(cal.quality).toBe('valid');
     expect(cal.responseValid).toBe(true);
     expect(cal.calibrationId).toBe('89663-12J40-SIM');
+    expect(cal.calibrationIds).toEqual(['89663-12J40-SIM']);
     expect(cal.calibrationIdStatus).toBe('valid');
+    expect(cal.recordCount).toBe(1);
+    expect(cal.rawHex).toBe(calHex);
 
+    // Exact 16-char CALID without NUL padding
+    const full16Hex = `49 04 01 ${asciiHex16('89663-12J40-ABCD')}`;
+    const full16 = decodeMode09CalibrationIdResponse(full16Hex);
+    expect(full16.quality).toBe('valid');
+    expect(full16.calibrationId).toBe('89663-12J40-ABCD');
+    expect(full16.calibrationIds).toEqual(['89663-12J40-ABCD']);
+
+    // Multiple 16-byte CALID records (recordCount = 2, 32 payload bytes)
+    const multiCalHex = `49 04 02 ${asciiHex16('89663-12J40-SIM')} ${asciiHex16('89665-12010-TCU')}`;
+    const multiCal = decodeMode09CalibrationIdResponse(multiCalHex);
+    expect(multiCal.quality).toBe('valid');
+    expect(multiCal.responseValid).toBe(true);
+    expect(multiCal.recordCount).toBe(2);
+    expect(multiCal.calibrationIds).toEqual(['89663-12J40-SIM', '89665-12010-TCU']);
+    expect(multiCal.calibrationId).toBe('89663-12J40-SIM, 89665-12010-TCU');
+    expect(multiCal.rawHex).toBe(multiCalHex);
+
+    // Negative / unavailable / unsupported responses
     const unsupportedCal = decodeMode09CalibrationIdResponse('7F 09 12');
     expect(unsupportedCal.calibrationId).toBeNull();
+    expect(unsupportedCal.calibrationIds).toEqual([]);
     expect(unsupportedCal.calibrationIdStatus).toBe('unsupported');
 
     const noDataCal = decodeMode09CalibrationIdResponse('NO DATA');
     expect(noDataCal.calibrationId).toBeNull();
+    expect(noDataCal.calibrationIds).toEqual([]);
     expect(noDataCal.calibrationIdStatus).toBe('unavailable');
 
-    const malformedCal = decodeMode09CalibrationIdResponse('49 04 01');
-    expect(malformedCal.calibrationId).toBeNull();
-    expect(malformedCal.calibrationIdStatus).toBe('malformed');
+    // Truncated records (header only, 15 bytes for 1 record, 20 bytes for 2 records)
+    expect(decodeMode09CalibrationIdResponse('49 04 01').calibrationIdStatus).toBe('malformed');
+    const truncated15 = '49 04 01 38 39 36 36 33 2D 31 32 4A 34 30 2D 53 49 4D';
+    const resTrunc15 = decodeMode09CalibrationIdResponse(truncated15);
+    expect(resTrunc15.quality).toBe('malformed');
+    expect(resTrunc15.calibrationId).toBeNull();
+    expect(resTrunc15.calibrationIds).toEqual([]);
+    expect(resTrunc15.calibrationIdStatus).toBe('malformed');
+    expect(resTrunc15.errorReason).toMatch(/Truncated Mode 09 PID 04 payload/i);
+
+    const truncatedMulti = `49 04 02 ${asciiHex16('89663-12J40-SIM')} 38 39 36 36`;
+    const resTruncMulti = decodeMode09CalibrationIdResponse(truncatedMulti);
+    expect(resTruncMulti.quality).toBe('malformed');
+    expect(resTruncMulti.calibrationIds).toEqual([]);
+
+    // Overlong payload (17 bytes for 1 record) and invalid record count (00)
+    const overlong17 = `49 04 01 ${asciiHex16('89663-12J40-SIM')} 00`;
+    expect(decodeMode09CalibrationIdResponse(overlong17).calibrationIdStatus).toBe('malformed');
+    const zeroCount = `49 04 00 ${asciiHex16('89663-12J40-SIM')}`;
+    expect(decodeMode09CalibrationIdResponse(zeroCount).calibrationIdStatus).toBe('malformed');
+
+    // Padding edge cases: all-zero 16-byte record and embedded NUL before trailing bytes
+    const allZeroSlot = `49 04 01 ${Array(16).fill('00').join(' ')}`;
+    expect(decodeMode09CalibrationIdResponse(allZeroSlot).calibrationIdStatus).toBe('malformed');
+
+    const embeddedNul = `49 04 01 38 39 00 36 33 00 00 00 00 00 00 00 00 00 00 00`;
+    const resEmbeddedNul = decodeMode09CalibrationIdResponse(embeddedNul);
+    expect(resEmbeddedNul.quality).toBe('malformed');
+    expect(resEmbeddedNul.calibrationIdStatus).toBe('malformed');
+    expect(resEmbeddedNul.calibrationIds).toEqual([]);
   });
 
   it('decodes Mode 02 PID 02 trigger DTC and parses Mode 02 freeze-frame entries', () => {

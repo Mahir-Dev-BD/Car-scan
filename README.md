@@ -45,8 +45,6 @@ bun run lint
 bun run build
 ```
 
-*(If running in an environment where `node_modules` is already populated, `npm test`, `npm run lint`, and `npm run build` execute the same `vitest run`, `tsc --noEmit`, and `vite build` scripts defined in `package.json`.)*
-
 ## Backend Scaffold (Optional)
 
 See [`backend/README.md`](./backend/README.md) for FastAPI setup and running `uvicorn app.main:app --reload --port 8000`.

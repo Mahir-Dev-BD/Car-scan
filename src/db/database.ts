@@ -162,8 +162,8 @@ function createSeededSessions(): DiagnosticSession[] {
   // Simulated Mode 09 response containing JDM frame number NZE161-1048219 (non-standard VIN)
   const corollaMode09Raw = '49 02 01 4E 5A 45 31 36 31 2D 31 30 34 38 32 31 39';
   const corollaMode09 = decodeMode09VinResponse(corollaMode09Raw);
-  // Simulated Mode 09 PID 04 response containing 89663-12J40-SIM
-  const corollaCalIdRaw = '49 04 01 38 39 36 36 33 2D 31 32 4A 34 30 2D 53 49 4D';
+  // Simulated Mode 09 PID 04 response containing 16-byte 0x00-padded 89663-12J40-SIM
+  const corollaCalIdRaw = '49 04 01 38 39 36 36 33 2D 31 32 4A 34 30 2D 53 49 4D 00';
   const corollaCalId = decodeMode09CalibrationIdResponse(corollaCalIdRaw);
 
   const corollaSession: DiagnosticSession = {
@@ -203,6 +203,7 @@ function createSeededSessions(): DiagnosticSession[] {
       identifierStatus: corollaMode09.identifierStatus,
       identifierValidationError: corollaMode09.classificationNote ?? corollaMode09.errorReason,
       calibrationId: corollaCalId.calibrationId,
+      calibrationIds: corollaCalId.calibrationIds,
       calibrationIdStatus: corollaCalId.calibrationIdStatus,
       ecuName: corolla.capabilities.ecuName,
       rawResponses: [corollaMode09Raw, corollaCalIdRaw],

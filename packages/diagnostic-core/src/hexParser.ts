@@ -4,6 +4,7 @@ import type {
   DataQuality,
   DecodedPidReading,
   Mode09IdentifierStatus,
+  Mode09Pid00Status,
   ObdServiceMode,
   PidCode,
   PidSupportStatus,
@@ -32,6 +33,7 @@ export interface Mode09VinDecodeResult {
 
 export interface Mode09SupportedPidsResult {
   ok: boolean;
+  status: Mode09Pid00Status;
   quality: DataQuality;
   supportedPids: string[];
   rawHex: string;
@@ -43,6 +45,7 @@ export interface Mode09CalibrationIdDecodeResult {
   quality: DataQuality;
   responseValid: boolean;
   calibrationId: string | null;
+  calibrationIds: string[];
   calibrationIdStatus: CalibrationIdStatus;
   recordCount: number | null;
   rawHex: string;
@@ -113,15 +116,27 @@ export function parseRawHexFrame(rawHex: string): ParsedHexFrame {
   const bytes = tokens.map((token) => parseInt(token, 16));
 
   if (bytes[0] === 0x7f) {
-    const reqService = tokens[1] ?? 'XX';
-    const nrc = tokens[2] ?? 'XX';
-    if (nrc === '11' || nrc === '12') {
+    if (bytes.length !== 3) {
+      return {
+        ok: false,
+        bytes,
+        normalizedHex: normalized,
+        quality: 'malformed',
+        errorReason: `Malformed ECU negative response "${normalized}": expected 3 bytes (7F <service> <NRC>)`,
+      };
+    }
+    const reqService = tokens[1];
+    const nrc = tokens[2];
+    if (nrc === '11' || nrc === '12' || nrc === '31') {
       return {
         ok: false,
         bytes,
         normalizedHex: normalized,
         quality: 'unsupported',
-        errorReason: `ECU negative response 7F ${reqService} ${nrc}: Service or PID not supported`,
+        errorReason:
+          nrc === '11'
+            ? `ECU negative response 7F ${reqService} 11: Service not supported`
+            : `ECU negative response 7F ${reqService} ${nrc}: Sub-function or PID not supported`,
       };
     }
     return {
@@ -348,22 +363,97 @@ export function decodeSupportedPidsBitmask(rawHex: string): string[] {
   return decodeBitmaskBytes(parsed.bytes.slice(2, 6));
 }
 
+interface Mode09NegativeClassification {
+  kind: Exclude<Mode09Pid00Status, 'valid'>;
+  quality: DataQuality;
+  errorReason: string;
+}
+
+function classifyMode09NegativeFrame(
+  parsed: ParsedHexFrame,
+  pidLabel: string
+): Mode09NegativeClassification {
+  if (parsed.quality === 'malformed') {
+    return {
+      kind: 'malformed',
+      quality: 'malformed',
+      errorReason: parsed.errorReason ?? `Malformed Mode 09 PID ${pidLabel} response`,
+    };
+  }
+
+  if (parsed.quality === 'no_data') {
+    return {
+      kind: 'unavailable',
+      quality: 'no_data',
+      errorReason: parsed.errorReason ?? `Mode 09 PID ${pidLabel} returned NO DATA (unavailable)`,
+    };
+  }
+
+  if (parsed.bytes[0] === 0x7f) {
+    if (parsed.bytes.length !== 3 || parsed.bytes[1] !== 0x09) {
+      return {
+        kind: 'malformed',
+        quality: 'malformed',
+        errorReason: `Malformed or mismatched Mode 09 PID ${pidLabel} negative response: ${parsed.normalizedHex}`,
+      };
+    }
+
+    const nrc = parsed.bytes[2];
+    if (nrc === 0x11) {
+      return {
+        kind: 'unsupported_service',
+        quality: 'unsupported',
+        errorReason: `ECU negative response ${parsed.normalizedHex}: Mode 09 service not supported`,
+      };
+    }
+    if (nrc === 0x12 || nrc === 0x31) {
+      return {
+        kind: 'unsupported_pid',
+        quality: 'unsupported',
+        errorReason: `ECU negative response ${parsed.normalizedHex}: Mode 09 PID ${pidLabel} not supported`,
+      };
+    }
+    if (nrc === 0x21 || nrc === 0x22 || nrc === 0x78) {
+      return {
+        kind: 'unavailable',
+        quality: 'ecu_error',
+        errorReason: `ECU negative response ${parsed.normalizedHex}: Mode 09 PID ${pidLabel} temporarily unavailable`,
+      };
+    }
+
+    return {
+      kind: 'ecu_error',
+      quality: 'ecu_error',
+      errorReason: `ECU negative response ${parsed.normalizedHex} for Mode 09 PID ${pidLabel}`,
+    };
+  }
+
+  return {
+    kind: 'ecu_error',
+    quality: parsed.quality,
+    errorReason: parsed.errorReason ?? `Mode 09 PID ${pidLabel} ECU error`,
+  };
+}
+
 export function decodeMode09SupportedPidsBitmask(rawHex: string): Mode09SupportedPidsResult {
   const parsed = parseRawHexFrame(rawHex);
   if (!parsed.ok) {
+    const neg = classifyMode09NegativeFrame(parsed, '00');
     return {
       ok: false,
-      quality: parsed.quality,
+      status: neg.kind,
+      quality: neg.quality,
       supportedPids: [],
       rawHex: parsed.normalizedHex,
       rawBytes: parsed.bytes,
-      errorReason: parsed.errorReason,
+      errorReason: neg.errorReason,
     };
   }
 
   if (parsed.bytes[0] !== 0x49 || parsed.bytes[1] !== 0x00) {
     return {
       ok: false,
+      status: 'malformed',
       quality: 'malformed',
       supportedPids: [],
       rawHex: parsed.normalizedHex,
@@ -380,6 +470,7 @@ export function decodeMode09SupportedPidsBitmask(rawHex: string): Mode09Supporte
   } else {
     return {
       ok: false,
+      status: 'malformed',
       quality: 'malformed',
       supportedPids: [],
       rawHex: parsed.normalizedHex,
@@ -390,6 +481,7 @@ export function decodeMode09SupportedPidsBitmask(rawHex: string): Mode09Supporte
 
   return {
     ok: true,
+    status: 'valid',
     quality: 'valid',
     supportedPids: decodeBitmaskBytes(dataBytes),
     rawHex: parsed.normalizedHex,
@@ -400,16 +492,23 @@ export function decodeMode09SupportedPidsBitmask(rawHex: string): Mode09Supporte
 export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   const parsed = parseRawHexFrame(rawHex);
   if (!parsed.ok) {
+    const neg = classifyMode09NegativeFrame(parsed, '02');
+    const identifierStatus: Mode09IdentifierStatus =
+      neg.kind === 'unsupported_service' || neg.kind === 'unsupported_pid'
+        ? 'unsupported'
+        : neg.kind === 'malformed'
+        ? 'invalid_vin_format'
+        : 'error';
     return {
-      quality: parsed.quality,
+      quality: neg.quality,
       responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: null,
-      identifierStatus: parsed.quality === 'unsupported' ? 'unsupported' : 'error',
+      identifierStatus,
       recordCount: null,
       rawHex: parsed.normalizedHex,
       rawBytes: parsed.bytes,
-      errorReason: parsed.errorReason,
+      errorReason: neg.errorReason,
     };
   }
 
@@ -546,28 +645,32 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   };
 }
 
+const MODE09_CALID_RECORD_BYTES = 16;
+
 export function decodeMode09CalibrationIdResponse(
   rawHex: string
 ): Mode09CalibrationIdDecodeResult {
   const parsed = parseRawHexFrame(rawHex);
   if (!parsed.ok) {
+    const neg = classifyMode09NegativeFrame(parsed, '04');
     const status: CalibrationIdStatus =
-      parsed.quality === 'unsupported'
+      neg.kind === 'unsupported_service' || neg.kind === 'unsupported_pid'
         ? 'unsupported'
-        : parsed.quality === 'no_data'
+        : neg.kind === 'unavailable'
         ? 'unavailable'
-        : parsed.quality === 'malformed'
+        : neg.kind === 'malformed'
         ? 'malformed'
         : 'error';
     return {
-      quality: parsed.quality,
+      quality: neg.quality,
       responseValid: false,
       calibrationId: null,
+      calibrationIds: [],
       calibrationIdStatus: status,
       recordCount: null,
       rawHex: parsed.normalizedHex,
       rawBytes: parsed.bytes,
-      errorReason: parsed.errorReason,
+      errorReason: neg.errorReason,
     };
   }
 
@@ -576,6 +679,7 @@ export function decodeMode09CalibrationIdResponse(
       quality: 'malformed',
       responseValid: false,
       calibrationId: null,
+      calibrationIds: [],
       calibrationIdStatus: 'malformed',
       recordCount: null,
       rawHex: parsed.normalizedHex,
@@ -590,6 +694,7 @@ export function decodeMode09CalibrationIdResponse(
       quality: 'malformed',
       responseValid: false,
       calibrationId: null,
+      calibrationIds: [],
       calibrationIdStatus: 'malformed',
       recordCount,
       rawHex: parsed.normalizedHex,
@@ -599,60 +704,103 @@ export function decodeMode09CalibrationIdResponse(
   }
 
   const payloadBytes = parsed.bytes.slice(3);
-  if (payloadBytes.length === 0) {
+  const expectedPayloadLength = recordCount * MODE09_CALID_RECORD_BYTES;
+
+  if (payloadBytes.length < expectedPayloadLength) {
     return {
       quality: 'malformed',
       responseValid: false,
       calibrationId: null,
+      calibrationIds: [],
       calibrationIdStatus: 'malformed',
       recordCount,
       rawHex: parsed.normalizedHex,
       rawBytes: parsed.bytes,
-      errorReason: 'Truncated Mode 09 PID 04 payload: missing calibration ID bytes',
+      errorReason: `Truncated Mode 09 PID 04 payload: expected ${expectedPayloadLength} byte(s) for ${recordCount} 16-byte CALID record(s), received ${payloadBytes.length}`,
     };
   }
 
-  // Strip trailing NUL (0x00) padding allowed by SAE J1979 for 16-byte CALID records
-  let endIdx = payloadBytes.length;
-  while (endIdx > 0 && payloadBytes[endIdx - 1] === 0x00) {
-    endIdx -= 1;
-  }
-  const activeBytes = payloadBytes.slice(0, endIdx);
-  if (activeBytes.length === 0 || activeBytes.some((b) => b < 0x20 || b > 0x7e)) {
+  if (payloadBytes.length > expectedPayloadLength) {
     return {
       quality: 'malformed',
       responseValid: false,
       calibrationId: null,
+      calibrationIds: [],
       calibrationIdStatus: 'malformed',
       recordCount,
       rawHex: parsed.normalizedHex,
       rawBytes: parsed.bytes,
-      errorReason: 'Mode 09 PID 04 payload contains invalid or non-printable ASCII bytes',
+      errorReason: `Unexpected Mode 09 PID 04 payload length: expected ${expectedPayloadLength} byte(s) for ${recordCount} 16-byte CALID record(s), received ${payloadBytes.length}`,
     };
   }
 
-  const calibrationId = activeBytes
-    .map((b) => String.fromCharCode(b))
-    .join('')
-    .trim();
+  const calibrationIds: string[] = [];
+  for (let i = 0; i < recordCount; i++) {
+    const start = i * MODE09_CALID_RECORD_BYTES;
+    const recordBytes = payloadBytes.slice(start, start + MODE09_CALID_RECORD_BYTES);
 
-  if (!calibrationId) {
-    return {
-      quality: 'malformed',
-      responseValid: false,
-      calibrationId: null,
-      calibrationIdStatus: 'malformed',
-      recordCount,
-      rawHex: parsed.normalizedHex,
-      rawBytes: parsed.bytes,
-      errorReason: 'Mode 09 PID 04 payload decoded to an empty calibration ID',
-    };
+    // SAE J1979 Mode 09 PID 04 specifies right-padding with 0x00 inside each 16-byte field
+    let endIdx = recordBytes.length;
+    while (endIdx > 0 && recordBytes[endIdx - 1] === 0x00) {
+      endIdx -= 1;
+    }
+
+    const activeBytes = recordBytes.slice(0, endIdx);
+    if (activeBytes.length === 0) {
+      return {
+        quality: 'malformed',
+        responseValid: false,
+        calibrationId: null,
+        calibrationIds: [],
+        calibrationIdStatus: 'malformed',
+        recordCount,
+        rawHex: parsed.normalizedHex,
+        rawBytes: parsed.bytes,
+        errorReason: `Mode 09 PID 04 CALID record #${i + 1} is empty (all 0x00 padding)`,
+      };
+    }
+
+    if (activeBytes.some((b) => b < 0x20 || b > 0x7e)) {
+      return {
+        quality: 'malformed',
+        responseValid: false,
+        calibrationId: null,
+        calibrationIds: [],
+        calibrationIdStatus: 'malformed',
+        recordCount,
+        rawHex: parsed.normalizedHex,
+        rawBytes: parsed.bytes,
+        errorReason: `Mode 09 PID 04 CALID record #${i + 1} contains non-printable or embedded NUL bytes`,
+      };
+    }
+
+    const calId = activeBytes
+      .map((b) => String.fromCharCode(b))
+      .join('')
+      .trim();
+
+    if (!calId) {
+      return {
+        quality: 'malformed',
+        responseValid: false,
+        calibrationId: null,
+        calibrationIds: [],
+        calibrationIdStatus: 'malformed',
+        recordCount,
+        rawHex: parsed.normalizedHex,
+        rawBytes: parsed.bytes,
+        errorReason: `Mode 09 PID 04 CALID record #${i + 1} decoded to an empty calibration ID`,
+      };
+    }
+
+    calibrationIds.push(calId);
   }
 
   return {
     quality: 'valid',
     responseValid: true,
-    calibrationId,
+    calibrationId: calibrationIds.join(', '),
+    calibrationIds,
     calibrationIdStatus: 'valid',
     recordCount,
     rawHex: parsed.normalizedHex,

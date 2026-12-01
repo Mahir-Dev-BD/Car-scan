@@ -567,11 +567,22 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
       if (!calId) {
         return '7F 09 12';
       }
-      const asciiHex = calId
-        .split('')
-        .map((c) => toHexByte(c.charCodeAt(0)))
-        .join(' ');
-      return `49 04 01 ${asciiHex}`;
+      const calRecords = calId
+        .split(',')
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0);
+      if (calRecords.length === 0) {
+        return '7F 09 12';
+      }
+      const encodedBytes: string[] = [];
+      for (const record of calRecords) {
+        const clipped = record.slice(0, 16);
+        for (let i = 0; i < 16; i++) {
+          const byteVal = i < clipped.length ? clipped.charCodeAt(i) : 0x00;
+          encodedBytes.push(toHexByte(byteVal));
+        }
+      }
+      return `49 04 ${toHexByte(calRecords.length)} ${encodedBytes.join(' ')}`;
     }
     return '7F 09 12';
   }

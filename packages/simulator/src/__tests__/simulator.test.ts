@@ -87,7 +87,12 @@ describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
       mode: '03',
       rawCommand: '03',
     });
-    const parsedDtcs = parseDtcResponse('03', dtcRes.rawHex);
+    const parsedDtcs = parseDtcResponse(
+      '03',
+      dtcRes.rawHex,
+      '7E8 (Simulated ECM)',
+      'iso15765_count'
+    );
     expect(parsedDtcs.quality).toBe('valid');
     expect(parsedDtcs.dtcs.map((d) => d.code)).toContain('P0301');
 
@@ -96,7 +101,12 @@ describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
     expect(clearRes.rawHex).toBe('44');
     const afterClear = await adapter.sendRequest({ mode: '03', rawCommand: '03' });
     expect(afterClear.rawHex).toBe('43 00 00 00');
-    const parsedAfterClear = parseDtcResponse('03', afterClear.rawHex);
+    const parsedAfterClear = parseDtcResponse(
+      '03',
+      afterClear.rawHex,
+      '7E8 (Simulated ECM)',
+      'iso15765_count'
+    );
     expect(parsedAfterClear.quality).toBe('valid');
     expect(parsedAfterClear.dtcs).toEqual([]);
 
@@ -182,9 +192,23 @@ describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
     expect(decodedBitmask.supportedPids).toContain('04');
 
     const m0904 = await adapter.sendRequest({ mode: '09', pid: '04', rawCommand: '09 04' });
+    // Header (49 04 01) + 16-byte NUL-padded CALID record = 19 bytes total
+    expect(m0904.rawHex.split(' ')).toHaveLength(19);
     const decodedCal = decodeMode09CalibrationIdResponse(m0904.rawHex);
     expect(decodedCal.quality).toBe('valid');
     expect(decodedCal.calibrationId).toBe('89663-12J40-SIM');
+    expect(decodedCal.calibrationIds).toEqual(['89663-12J40-SIM']);
+
+    // Multi-CALID profile encodes 2 x 16-byte slots = 35 bytes total (49 04 02 + 32 bytes)
+    const multiCalProfile = structuredClone(corolla);
+    multiCalProfile.capabilities.sampleCalibrationId = '89663-12J40-SIM, 89665-12010-SIM';
+    adapter.setVehicleProfile(multiCalProfile);
+    const m0904Multi = await adapter.sendRequest({ mode: '09', pid: '04', rawCommand: '09 04' });
+    expect(m0904Multi.rawHex.split(' ')).toHaveLength(35);
+    const decodedMultiCal = decodeMode09CalibrationIdResponse(m0904Multi.rawHex);
+    expect(decodedMultiCal.quality).toBe('valid');
+    expect(decodedMultiCal.calibrationIds).toEqual(['89663-12J40-SIM', '89665-12010-SIM']);
+    adapter.setVehicleProfile(corolla);
 
     // Mode 02 PID 02 reflects custom trigger DTC vs unknown trigger (null)
     adapter.setSimulatedDtcs(

@@ -108,6 +108,14 @@ export type Mode09IdentifierStatus =
   | 'error'
   | 'not_queried';
 
+export type Mode09Pid00Status =
+  | 'valid'
+  | 'unsupported_service'
+  | 'unsupported_pid'
+  | 'unavailable'
+  | 'malformed'
+  | 'ecu_error';
+
 export type CalibrationIdStatus =
   | 'valid'
   | 'unavailable'
@@ -130,6 +138,7 @@ export interface VehicleInfoData {
   identifierStatus: Mode09IdentifierStatus;
   identifierValidationError?: string;
   calibrationId: string | null;
+  calibrationIds?: string[];
   calibrationIdStatus?: CalibrationIdStatus;
   calibrationIdNote?: string;
   ecuName: string | null;

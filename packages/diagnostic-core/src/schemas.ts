@@ -164,6 +164,7 @@ export const DiagnosticSessionSchema = z.object({
       identifierStatus: Mode09IdentifierStatusSchema,
       identifierValidationError: z.string().optional(),
       calibrationId: z.string().nullable(),
+      calibrationIds: z.array(z.string()).optional(),
       calibrationIdStatus: CalibrationIdStatusSchema.optional(),
       calibrationIdNote: z.string().optional(),
       ecuName: z.string().nullable(),
