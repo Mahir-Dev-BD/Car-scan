@@ -148,8 +148,12 @@ export const DiagnosticSessionSchema = z.object({
   adapterInfo: z.object({
     id: z.string(),
     name: z.string(),
+    adapterKind: z.enum(['simulated', 'physical', 'unknown']).optional(),
     transport: z.string(),
     protocol: z.string(),
+    protocolIdentificationStatus: z
+      .enum(['identified', 'unknown', 'unsupported', 'failed'])
+      .optional(),
     isSimulated: z.boolean(),
   }),
   isSimulated: z.literal(true),

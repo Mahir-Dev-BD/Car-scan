@@ -18,6 +18,10 @@ export interface FaultInjectionConfig {
   forceConnectionFailure: boolean;
   /** Optional probability 0..1 when inject* flags are active; defaults to 1.0 for deterministic simulation */
   faultProbability?: number;
+  /** Optional Milestone 3A fault flag: fail during protocol initialization step */
+  forceInitializationFailure?: boolean;
+  /** Optional Milestone 3A fault flag: force protocol identification to remain Unknown */
+  forceProtocolUnknown?: boolean;
 }
 
 export interface SimulationScenarioDefinition {

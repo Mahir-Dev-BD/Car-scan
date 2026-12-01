@@ -1,7 +1,10 @@
 import { create } from 'zustand';
 import type {
   AdapterConnectionState,
+  AdapterInfo,
+  AdapterLifecycleState,
   DiagnosticAdapter,
+  ProtocolIdentificationResult,
 } from '@kurumadiag/adapter-interface';
 import {
   PRIMARY_SENSOR_PIDS,
@@ -36,6 +39,9 @@ export interface AppState {
   scenario: SimulationScenarioId;
   faultInjection: FaultInjectionConfig;
   connectionState: AdapterConnectionState;
+  lifecycleState: AdapterLifecycleState;
+  adapterInfo: AdapterInfo;
+  protocolIdentification: ProtocolIdentificationResult;
   connectionError: string | null;
   isScanning: boolean;
   scanStepLabel: string;
@@ -83,11 +89,35 @@ function applyThemeClass(theme: 'light' | 'dark') {
 }
 
 export const useAppStore = create<AppState>((set, get) => {
-  simulatedAdapter.onStatusChange((nextState, err) => {
-    set({
-      connectionState: nextState,
-      connectionError: err ? err.message : null,
-    });
+  simulatedAdapter.onAdapterEvent((event) => {
+    if (event.type === 'lifecycle_changed') {
+      set({
+        lifecycleState: event.state,
+        connectionState: simulatedAdapter.getStatus(),
+        adapterInfo: simulatedAdapter.getInfo(),
+        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
+        connectionError: event.error ? event.error.message : null,
+        ...(event.state !== 'ready' && get().isStreamingLive
+          ? { isStreamingLive: false }
+          : {}),
+      });
+      if (event.state !== 'ready' && liveIntervalHandle) {
+        clearInterval(liveIntervalHandle);
+        liveIntervalHandle = null;
+      }
+    } else if (event.type === 'protocol_identified') {
+      set({
+        protocolIdentification: event.identification,
+        adapterInfo: simulatedAdapter.getInfo(),
+      });
+    } else if (event.type === 'unexpected_disconnect') {
+      get().stopLiveStream();
+      set({
+        connectionError: event.reason,
+        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
+        adapterInfo: simulatedAdapter.getInfo(),
+      });
+    }
   });
 
   return {
@@ -102,9 +132,14 @@ export const useAppStore = create<AppState>((set, get) => {
       injectMalformedFrame: false,
       injectEcuError: false,
       forceConnectionFailure: false,
+      forceInitializationFailure: false,
+      forceProtocolUnknown: false,
       faultProbability: 1,
     },
-    connectionState: 'disconnected',
+    connectionState: simulatedAdapter.getStatus(),
+    lifecycleState: simulatedAdapter.getLifecycleState(),
+    adapterInfo: simulatedAdapter.getInfo(),
+    protocolIdentification: simulatedAdapter.getProtocolIdentification(),
     connectionError: null,
     isScanning: false,
     scanStepLabel: '',
@@ -133,6 +168,8 @@ export const useAppStore = create<AppState>((set, get) => {
         unitSystem: merged.unitSystem,
         pollingIntervalMs: merged.pollingIntervalMs,
         selectedVehicleId: vehicle.identity.id,
+        adapterInfo: simulatedAdapter.getInfo(),
+        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
       });
     },
 
@@ -161,17 +198,19 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     selectVehicle: async (vehicle) => {
-      const wasConnected = get().connectionState === 'connected';
+      const currentLifecycle = get().lifecycleState;
       if (get().isStreamingLive) {
         get().stopLiveStream();
       }
-      if (wasConnected) {
-        await simulatedAdapter.disconnect();
+      if (currentLifecycle !== 'disconnected') {
+        await simulatedAdapter.disconnect('Vehicle profile switched');
       }
       simulatedAdapter.setVehicleProfile(vehicle);
       simulatedAdapter.resetScenarioDtcs();
       set({
         selectedVehicleId: vehicle.identity.id,
+        adapterInfo: simulatedAdapter.getInfo(),
+        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
         liveReadings: {},
         liveHistory: [],
         currentScanSession: null,
@@ -197,6 +236,10 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     connectAdapter: async () => {
+      const current = get().lifecycleState;
+      if (current !== 'disconnected' && current !== 'error') {
+        return;
+      }
       set({ connectionError: null, lastClearedMessage: null });
       try {
         await simulatedAdapter.connect({ timeoutMs: 2500 });
@@ -214,9 +257,10 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     startFullScan: async (vehicle) => {
-      if (get().connectionState !== 'connected') {
+      if (get().lifecycleState !== 'ready') {
         set({
-          connectionError: 'Connect the simulated OBD-II adapter before starting a scan.',
+          connectionError:
+            'Wait until the simulated OBD-II adapter reaches Ready state before starting a scan.',
         });
         return null;
       }
@@ -272,9 +316,10 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     startLiveStream: (vehicle) => {
-      if (get().connectionState !== 'connected') {
+      if (get().lifecycleState !== 'ready') {
         set({
-          connectionError: 'Connect the simulated adapter before starting live telemetry.',
+          connectionError:
+            'Connect the simulated adapter until Ready before starting live telemetry.',
         });
         return;
       }
@@ -283,7 +328,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       const pollOnce = async () => {
-        if (get().connectionState !== 'connected') {
+        if (get().lifecycleState !== 'ready') {
           get().stopLiveStream();
           return;
         }
@@ -292,7 +337,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const newExchanges: RawDiagnosticExchange[] = [];
 
         for (const pid of PRIMARY_SENSOR_PIDS) {
-          if (get().connectionState !== 'connected') break;
+          if (get().lifecycleState !== 'ready') break;
           try {
             const { reading, exchange } = await pollSingleSensorPid(
               simulatedAdapter,
@@ -310,7 +355,7 @@ export const useAppStore = create<AppState>((set, get) => {
               });
             }
           } catch {
-            // Adapter disconnected mid-poll
+            // Adapter disconnected or cancelled mid-poll
           }
         }
 
@@ -337,7 +382,16 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     clearSimulatedDtcs: async (vehicle) => {
-      if (get().connectionState !== 'connected') return;
+      if (get().lifecycleState !== 'ready') return;
+      const info = simulatedAdapter.getInfo();
+      if (info.adapterKind !== 'simulated' || !info.isSimulated) {
+        set({
+          connectionError:
+            'Mode 04 DTC clearing is restricted to simulated adapters in Milestone 3A.',
+        });
+        return;
+      }
+
       const res = await simulatedAdapter.sendRequest({
         mode: '04',
         rawCommand: '04',
@@ -364,7 +418,6 @@ export const useAppStore = create<AppState>((set, get) => {
             : `Simulated Mode 04 returned: ${res.rawHex}`,
       }));
 
-      // Re-scan automatically so the user sees updated DTC table decoded from raw hex
       await get().startFullScan(vehicle);
     },
   };

@@ -1,4 +1,7 @@
-import type { DiagnosticAdapter } from '@kurumadiag/adapter-interface';
+import {
+  AdapterError,
+  type DiagnosticAdapter,
+} from '@kurumadiag/adapter-interface';
 import {
   decodeMode02TriggerDtc,
   decodeMode09CalibrationIdResponse,
@@ -37,15 +40,39 @@ function makeExchangeId(): string {
   return `ex-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function assertAdapterReady(adapter: DiagnosticAdapter): void {
+  if (typeof adapter.getLifecycleState === 'function') {
+    const lifecycle = adapter.getLifecycleState();
+    if (lifecycle !== 'ready') {
+      throw new AdapterError(
+        lifecycle === 'disconnected' ? 'NOT_CONNECTED' : 'NOT_READY',
+        `Cannot execute diagnostics while adapter lifecycle is '${lifecycle}' (expected 'ready').`,
+        { category: 'lifecycle', recoverable: true }
+      );
+    }
+    return;
+  }
+
+  if (adapter.getStatus() !== 'connected') {
+    throw new AdapterError(
+      'NOT_CONNECTED',
+      'Cannot execute diagnostics while adapter is disconnected.',
+      { category: 'lifecycle', recoverable: true }
+    );
+  }
+}
+
 export async function runFullDiagnosticScan(
   adapter: DiagnosticAdapter,
   vehicle: VehicleProfile,
   scenarioLabel: string,
   onProgress?: ScanProgressCallback
 ): Promise<FullScanOutput> {
+  assertAdapterReady(adapter);
   const startedAt = new Date().toISOString();
   const rawExchanges: RawDiagnosticExchange[] = [];
   const adapterInfo = adapter.getInfo();
+  const protocolIdentification = adapter.getProtocolIdentification?.();
   let hasErrors = false;
 
   onProgress?.('Querying Mode 09 vehicle information...', 12);
@@ -421,7 +448,13 @@ export async function runFullDiagnosticScan(
   onProgress?.('Scanning Modes 03 / 07 / 0A for Diagnostic Trouble Codes...', 72);
   const dtcs: DtcRecord[] = [];
   const dtcModes: Array<'03' | '07' | '0A'> = ['03', '07', '0A'];
-  const dtcProtocol = resolveDtcProtocolFormat(adapterInfo.protocol);
+  const negotiatedProtocolLabel = protocolIdentification
+    ? protocolIdentification.status === 'identified' ||
+      protocolIdentification.status === 'unsupported'
+      ? protocolIdentification.label
+      : 'Unknown'
+    : adapterInfo.protocol;
+  const dtcProtocol = resolveDtcProtocolFormat(negotiatedProtocolLabel);
 
   for (const mode of dtcModes) {
     const res = await adapter.sendRequest({
@@ -614,9 +647,11 @@ export async function runFullDiagnosticScan(
     adapterInfo: {
       id: adapterInfo.id,
       name: adapterInfo.name,
+      adapterKind: adapterInfo.adapterKind,
       transport: adapterInfo.transport,
-      protocol: adapterInfo.protocol,
-      isSimulated: true,
+      protocol: negotiatedProtocolLabel,
+      protocolIdentificationStatus: protocolIdentification?.status,
+      isSimulated: adapterInfo.isSimulated,
     },
     isSimulated: true,
     scenarioLabel,
@@ -647,6 +682,7 @@ export async function pollSingleSensorPid(
   pid: PidCode,
   vehicle: VehicleProfile
 ): Promise<{ reading: DecodedPidReading; exchange: RawDiagnosticExchange }> {
+  assertAdapterReady(adapter);
   const res = await adapter.sendRequest({
     mode: '01',
     pid,

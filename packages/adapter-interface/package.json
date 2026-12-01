@@ -9,6 +9,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@kurumadiag/diagnostic-core": "workspace:*"
+    "@kurumadiag/diagnostic-core": "workspace:*",
+    "zod": "^4.6.7"
   }
 }

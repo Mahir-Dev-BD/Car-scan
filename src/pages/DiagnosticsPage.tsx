@@ -27,6 +27,12 @@ import {
 } from '../hooks/useDiagnosticQueries';
 import { useAppStore } from '../store/useAppStore';
 import {
+  formatAdapterKindLabel,
+  formatLifecycleLabel,
+  formatProtocolStatusText,
+  formatTransportLabel,
+} from '../utils/adapterPresentation';
+import {
   formatReadingValue,
   formatTimestamp,
   getQualityPresentation,
@@ -39,7 +45,9 @@ export const DiagnosticsPage: React.FC = () => {
   const selectedVehicleId = useAppStore((s) => s.selectedVehicleId);
   const scenario = useAppStore((s) => s.scenario);
   const faultInjection = useAppStore((s) => s.faultInjection);
-  const connectionState = useAppStore((s) => s.connectionState);
+  const lifecycleState = useAppStore((s) => s.lifecycleState);
+  const adapterInfo = useAppStore((s) => s.adapterInfo);
+  const protocolIdentification = useAppStore((s) => s.protocolIdentification);
   const connectionError = useAppStore((s) => s.connectionError);
   const isScanning = useAppStore((s) => s.isScanning);
   const scanStepLabel = useAppStore((s) => s.scanStepLabel);
@@ -97,12 +105,14 @@ export const DiagnosticsPage: React.FC = () => {
           <div>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span className="font-semibold text-blue-700 dark:text-blue-400">
-                Simulated Diagnostic Session
+                {formatAdapterKindLabel(adapterInfo.adapterKind)}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{activeVehicle.identity.marketLabel}</span>
+              <span>{formatTransportLabel(adapterInfo.transport)}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono">{activeVehicle.capabilities.supportedProtocols[0]}</span>
+              <span className="font-mono">{formatLifecycleLabel(lifecycleState, adapterInfo.adapterKind)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono">{formatProtocolStatusText(protocolIdentification)}</span>
             </div>
             <h2 className="mt-1 font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
               {activeVehicle.identity.modelYear} {activeVehicle.identity.manufacturer}{' '}
@@ -124,7 +134,9 @@ export const DiagnosticsPage: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {connectionState === 'connected' ? (
+            {lifecycleState === 'ready' ||
+            lifecycleState === 'connected' ||
+            lifecycleState === 'initializing' ? (
               <button
                 type="button"
                 onClick={() => void disconnectAdapter()}
@@ -136,18 +148,24 @@ export const DiagnosticsPage: React.FC = () => {
             ) : (
               <button
                 type="button"
-                disabled={connectionState === 'connecting'}
+                disabled={
+                  lifecycleState === 'connecting' || lifecycleState === 'disconnecting'
+                }
                 onClick={() => void connectAdapter()}
                 className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200 whitespace-nowrap"
               >
                 <Plug className="h-3.5 w-3.5" aria-hidden="true" />
-                {connectionState === 'connecting' ? 'Connecting...' : 'Connect Simulator'}
+                {lifecycleState === 'connecting'
+                  ? 'Connecting...'
+                  : lifecycleState === 'disconnecting'
+                  ? 'Disconnecting...'
+                  : 'Connect Simulator'}
               </button>
             )}
 
             <button
               type="button"
-              disabled={connectionState !== 'connected' || isScanning}
+              disabled={lifecycleState !== 'ready' || isScanning}
               onClick={() => {
                 setSavedNoticeId(null);
                 void startFullScan(activeVehicle);
@@ -170,7 +188,7 @@ export const DiagnosticsPage: React.FC = () => {
             ) : (
               <button
                 type="button"
-                disabled={connectionState !== 'connected'}
+                disabled={lifecycleState !== 'ready'}
                 onClick={() => startLiveStream(activeVehicle)}
                 className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
               >
@@ -524,7 +542,7 @@ export const DiagnosticsPage: React.FC = () => {
             {currentScanSession.dtcs.length > 0 && (
               <button
                 type="button"
-                disabled={connectionState !== 'connected'}
+                disabled={lifecycleState !== 'ready'}
                 onClick={() => setConfirmClearModal(true)}
                 className="inline-flex items-center gap-2 rounded-lg border border-rose-300 bg-white px-3.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900/60 dark:bg-slate-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
               >

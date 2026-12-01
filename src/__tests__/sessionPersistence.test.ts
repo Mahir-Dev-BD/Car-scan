@@ -189,6 +189,7 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
       const info: AdapterInfo = {
         id: 'mock-adapter',
         name: 'Mock Test Adapter',
+        adapterKind: 'simulated',
         transport: 'simulated',
         protocol,
         firmwareVersion: 'MOCK-v1.0',
@@ -382,5 +383,31 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
     );
     expect(dtcExchanges.length).toBe(3);
     expect(dtcExchanges.every((ex) => ex.quality === 'unsupported')).toBe(true);
+
+    // Runner enforces ready lifecycle and preserves Unknown protocol without CAN fallback
+    const simAdapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      scenario: 'misfire_lean_fault',
+      latencyMs: 2,
+      faultInjection: { forceProtocolUnknown: true },
+    });
+    await expect(
+      runFullDiagnosticScan(simAdapter, corolla, 'Disconnected Runner Reject')
+    ).rejects.toThrow(/disconnected/i);
+
+    await simAdapter.connect();
+    const { session: unknownProtoSession } = await runFullDiagnosticScan(
+      simAdapter,
+      corolla,
+      'Unknown Protocol Runner Verification'
+    );
+    expect(unknownProtoSession.adapterInfo.adapterKind).toBe('simulated');
+    expect(unknownProtoSession.adapterInfo.protocol).toBe('Unknown');
+    expect(unknownProtoSession.adapterInfo.protocolIdentificationStatus).toBe('unknown');
+    expect(unknownProtoSession.dtcs).toEqual([]);
+    const unknownDtcExchanges = unknownProtoSession.rawExchanges.filter(
+      (ex) => ex.mode === '03' || ex.mode === '07' || ex.mode === '0A'
+    );
+    expect(unknownDtcExchanges.every((ex) => ex.quality === 'unsupported')).toBe(true);
   });
 });

@@ -185,8 +185,10 @@ export interface SessionVehicleSnapshot {
 export interface SessionAdapterInfo {
   id: string;
   name: string;
+  adapterKind?: 'simulated' | 'physical' | 'unknown';
   transport: string;
   protocol: string;
+  protocolIdentificationStatus?: 'identified' | 'unknown' | 'unsupported' | 'failed';
   isSimulated: boolean;
 }
 

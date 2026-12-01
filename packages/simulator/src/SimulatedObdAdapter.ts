@@ -1,589 +1,72 @@
-import {
-  AdapterError,
-  type AdapterConnectOptions,
-  type AdapterConnectionState,
-  type AdapterInfo,
-  type AdapterStatusListener,
-  type DiagnosticAdapter,
-  type DiagnosticRequest,
-  type DiagnosticResponse,
-} from '@kurumadiag/adapter-interface';
-import {
-  encodeDtcToBytes,
-  type PidCode,
-} from '@kurumadiag/diagnostic-core';
+import { TransportBackedAdapter } from '@kurumadiag/adapter-interface';
 import type { VehicleProfile } from '@kurumadiag/vehicle-data';
+import { SimulatedTransport, SIMULATION_SCENARIOS } from './SimulatedTransport';
 import type {
   FaultInjectionConfig,
   SimulatedDtcSeed,
-  SimulationScenarioDefinition,
   SimulationScenarioId,
   SimulatorOptions,
 } from './types';
 
-export const SIMULATION_SCENARIOS: Record<
-  SimulationScenarioId,
-  SimulationScenarioDefinition
-> = {
-  nominal_idle: {
-    id: 'nominal_idle',
-    label: 'Nominal Warm Idle',
-    description: 'Steady warm engine idle (~760 RPM, 88°C coolant, 0 km/h, no active DTCs).',
-    defaultDtcs: [],
-  },
-  highway_cruise: {
-    id: 'highway_cruise',
-    label: 'Highway Cruise (80–95 km/h)',
-    description: 'Simulated steady highway load with varying throttle and engine speed.',
-    defaultDtcs: [],
-  },
-  misfire_lean_fault: {
-    id: 'misfire_lean_fault',
-    label: 'Misfire & Lean Trim Fault (P0301 / P0171)',
-    description:
-      'Rough idle oscillation with stored P0301, pending P0171, and Mode 02 freeze-frame capture.',
-    defaultDtcs: [
-      { code: 'P0301', status: 'stored' },
-      { code: 'P0171', status: 'pending' },
-    ],
-  },
-  thermostat_catalyst_fault: {
-    id: 'thermostat_catalyst_fault',
-    label: 'Thermostat & Catalyst Fault (P0128 / P0420)',
-    description:
-      'Coolant temperature held below regulating threshold (~68°C) with stored P0128 and P0420.',
-    defaultDtcs: [
-      { code: 'P0128', status: 'stored' },
-      { code: 'P0420', status: 'permanent' },
-    ],
-  },
-};
+export { SIMULATION_SCENARIOS };
 
-function toHexByte(value: number): string {
-  const clamped = Math.max(0, Math.min(255, Math.round(value)));
-  return clamped.toString(16).toUpperCase().padStart(2, '0');
-}
-
-function delay(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export class SimulatedObdAdapter implements DiagnosticAdapter {
-  private vehicleProfile: VehicleProfile;
-  private scenario: SimulationScenarioId;
-  private latencyMs: number;
-  private faultInjection: FaultInjectionConfig;
-  private status: AdapterConnectionState = 'disconnected';
-  private listeners = new Set<AdapterStatusListener>();
-  private activeDtcs: SimulatedDtcSeed[] = [];
-  private freezeFrameTriggerDtc: string | null | undefined = undefined;
-  private simTick = 0;
-  private startTimeMs = Date.now();
+export class SimulatedObdAdapter extends TransportBackedAdapter {
+  private readonly simulatedTransport: SimulatedTransport;
 
   constructor(options: SimulatorOptions) {
-    this.vehicleProfile = options.vehicleProfile;
-    this.scenario = options.scenario ?? 'nominal_idle';
-    this.latencyMs = options.latencyMs ?? 35;
-    this.freezeFrameTriggerDtc = options.freezeFrameTriggerDtc;
-    this.faultInjection = {
-      injectTimeout: false,
-      injectMalformedFrame: false,
-      injectEcuError: false,
-      forceConnectionFailure: false,
-      faultProbability: 1,
-      ...options.faultInjection,
-    };
-    this.resetScenarioDtcs();
+    const transport = new SimulatedTransport(options);
+    super({ transport });
+    this.simulatedTransport = transport;
   }
 
-  public getInfo(): AdapterInfo {
-    return {
-      id: 'sim-elm327-iso15765',
-      name: 'KurumaDiag Simulated OBD-II Interface',
-      transport: 'simulated',
-      protocol:
-        this.vehicleProfile.capabilities.supportedProtocols[0] ??
-        'ISO 15765-4 CAN (Simulated)',
-      firmwareVersion: 'SIM-ELM327-v1.0',
-      isSimulated: true,
-    };
-  }
-
-  public getStatus(): AdapterConnectionState {
-    return this.status;
-  }
-
-  public onStatusChange(listener: AdapterStatusListener): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-
-  private setStatus(next: AdapterConnectionState, error?: AdapterError | null): void {
-    this.status = next;
-    for (const listener of this.listeners) {
-      listener(next, error ?? null);
-    }
+  public getSimulatedTransport(): SimulatedTransport {
+    return this.simulatedTransport;
   }
 
   public setVehicleProfile(profile: VehicleProfile): void {
-    this.vehicleProfile = profile;
+    this.simulatedTransport.setVehicleProfile(profile);
   }
 
   public getVehicleProfile(): VehicleProfile {
-    return this.vehicleProfile;
+    return this.simulatedTransport.getVehicleProfile();
   }
 
   public setScenario(scenario: SimulationScenarioId): void {
-    this.scenario = scenario;
-    this.simTick = 0;
-    this.startTimeMs = Date.now();
-    this.resetScenarioDtcs();
+    this.simulatedTransport.setScenario(scenario);
   }
 
   public getScenario(): SimulationScenarioId {
-    return this.scenario;
+    return this.simulatedTransport.getScenario();
   }
 
   public getActiveDtcs(): SimulatedDtcSeed[] {
-    return [...this.activeDtcs];
+    return this.simulatedTransport.getActiveDtcs();
   }
 
   public setSimulatedDtcs(
     dtcs: SimulatedDtcSeed[],
     freezeFrameTriggerDtc?: string | null
   ): void {
-    this.activeDtcs = dtcs.map((d) => ({ ...d }));
-    this.freezeFrameTriggerDtc = freezeFrameTriggerDtc;
+    this.simulatedTransport.setSimulatedDtcs(dtcs, freezeFrameTriggerDtc);
   }
 
   public setFreezeFrameTriggerDtc(triggerDtc: string | null | undefined): void {
-    this.freezeFrameTriggerDtc = triggerDtc;
+    this.simulatedTransport.setFreezeFrameTriggerDtc(triggerDtc);
   }
 
   public setFaultInjection(partial: Partial<FaultInjectionConfig>): void {
-    this.faultInjection = { ...this.faultInjection, ...partial };
+    this.simulatedTransport.setFaultInjection(partial);
   }
 
   public getFaultInjection(): FaultInjectionConfig {
-    return { ...this.faultInjection };
+    return this.simulatedTransport.getFaultInjection();
   }
 
   public resetScenarioDtcs(): void {
-    const def = SIMULATION_SCENARIOS[this.scenario];
-    // Respect vehicle Mode 0A capability: if Mode 0A isn't supported, map permanent demo DTC to stored
-    const supportsMode0A =
-      this.vehicleProfile.capabilities.supportedServices.includes('0A');
-    this.activeDtcs = def.defaultDtcs.map((d) => ({
-      code: d.code,
-      status: d.status === 'permanent' && !supportsMode0A ? 'stored' : d.status,
-    }));
-    if (this.scenario === 'nominal_idle' || this.scenario === 'highway_cruise') {
-      this.freezeFrameTriggerDtc = undefined;
-    }
+    this.simulatedTransport.resetScenarioDtcs();
   }
 
-  public async connect(options?: AdapterConnectOptions): Promise<void> {
-    this.setStatus('connecting');
-    const handshakeDelay = Math.min(this.latencyMs * 2, options?.timeoutMs ?? 5000);
-    await delay(handshakeDelay);
-
-    if (this.faultInjection.forceConnectionFailure) {
-      const err = new AdapterError(
-        'CONNECTION_FAILED',
-        'Simulated adapter connection failure: Ignition or CAN bus handshake did not respond.',
-        { rawResponse: 'UNABLE TO CONNECT', recoverable: true }
-      );
-      this.setStatus('error', err);
-      throw err;
-    }
-
-    this.startTimeMs = Date.now();
-    this.setStatus('connected');
-  }
-
-  public async disconnect(): Promise<void> {
-    await delay(Math.min(15, this.latencyMs));
-    this.setStatus('disconnected');
-  }
-
-  private shouldTriggerFault(enabled: boolean): boolean {
-    if (!enabled) return false;
-    const prob = this.faultInjection.faultProbability ?? 1;
-    return prob >= 1 ? true : Math.random() <= prob;
-  }
-
-  public async sendRequest(request: DiagnosticRequest): Promise<DiagnosticResponse> {
-    if (this.status !== 'connected') {
-      throw new AdapterError(
-        'NOT_CONNECTED',
-        'Cannot send OBD-II request while adapter is disconnected.',
-        { recoverable: true }
-      );
-    }
-
-    const started = Date.now();
-    const timeoutLimit = request.timeoutMs ?? 2000;
-
-    if (this.shouldTriggerFault(this.faultInjection.injectTimeout) || timeoutLimit < this.latencyMs) {
-      await delay(Math.min(timeoutLimit, Math.max(25, this.latencyMs)));
-      return {
-        requestHex: request.rawCommand,
-        rawHex: '',
-        receivedAt: new Date().toISOString(),
-        durationMs: Date.now() - started,
-        status: 'timeout',
-        errorCode: 'TIMEOUT',
-        errorMessage: `Simulated communication timeout after ${timeoutLimit}ms waiting for ${request.rawCommand}`,
-      };
-    }
-
-    await delay(this.latencyMs);
-    this.simTick += 1;
-
-    if (this.shouldTriggerFault(this.faultInjection.injectMalformedFrame)) {
-      const malformedSamples = [
-        `41 ${request.pid ?? '0C'} ZZ`,
-        `41 ${request.pid ?? '0C'}`,
-        `4F ${request.pid ?? '00'} 1A`,
-      ];
-      const rawHex = malformedSamples[this.simTick % malformedSamples.length];
-      return {
-        requestHex: request.rawCommand,
-        rawHex,
-        receivedAt: new Date().toISOString(),
-        durationMs: Date.now() - started,
-        status: 'malformed',
-        errorCode: 'MALFORMED_RESPONSE',
-        errorMessage: `Simulated malformed frame received: ${rawHex}`,
-      };
-    }
-
-    if (this.shouldTriggerFault(this.faultInjection.injectEcuError)) {
-      const rawHex = `7F ${request.mode} 22`;
-      return {
-        requestHex: request.rawCommand,
-        rawHex,
-        receivedAt: new Date().toISOString(),
-        durationMs: Date.now() - started,
-        status: 'ecu_error',
-        errorCode: 'ECU_ERROR',
-        errorMessage: `Simulated ECU conditions-not-correct negative response (${rawHex})`,
-      };
-    }
-
-    const rawHex = this.buildRawResponseHex(request);
-    return {
-      requestHex: request.rawCommand,
-      rawHex,
-      receivedAt: new Date().toISOString(),
-      durationMs: Date.now() - started,
-      status: rawHex.startsWith('7F') ? 'ecu_error' : 'ok',
-    };
-  }
-
-  private buildRawResponseHex(request: DiagnosticRequest): string {
-    const { capabilities } = this.vehicleProfile;
-
-    if (!capabilities.supportedServices.includes(request.mode)) {
-      // ISO 14229 / SAE J1979 NRC 0x11: Service Not Supported
-      return `7F ${request.mode} 11`;
-    }
-
-    switch (request.mode) {
-      case '01':
-        return this.buildMode01Hex((request.pid ?? '00').toUpperCase() as PidCode);
-      case '02':
-        return this.buildMode02Hex(
-          (request.pid ?? '0C').toUpperCase(),
-          request.frameNumber ?? 0
-        );
-      case '03':
-        return this.buildDtcHex('43', 'stored');
-      case '07':
-        return this.buildDtcHex('47', 'pending');
-      case '0A':
-        return this.buildDtcHex('4A', 'permanent');
-      case '04':
-        // Simulated clear only: clears stored and pending simulated DTCs
-        this.activeDtcs = this.activeDtcs.filter((d) => d.status === 'permanent');
-        return '44';
-      case '09':
-        return this.buildMode09Hex(request.pid ?? '02');
-      default:
-        return `7F ${request.mode} 11`;
-    }
-  }
-
-  private samplePhysicsState(): Record<PidCode, number> {
-    const t = (Date.now() - this.startTimeMs) / 1000 + this.simTick * 0.35;
-    const waveA = Math.sin(t * 1.4);
-    const waveB = Math.cos(t * 0.8);
-
-    switch (this.scenario) {
-      case 'highway_cruise':
-        return {
-          '00': 0,
-          '01': 0,
-          '0C': 2320 + waveA * 180 + waveB * 65,
-          '0D': Math.round(86 + waveB * 6),
-          '05': Math.round(89 + waveA * 1.5),
-          '11': Number((27.5 + waveA * 4.2).toFixed(1)),
-          '0F': Math.round(29 + waveB * 1.5),
-          '04': Number((46.0 + waveA * 7.5).toFixed(1)),
-          '0B': Math.round(68 + waveA * 8),
-          '10': Number((24.8 + waveA * 3.4).toFixed(2)),
-        };
-      case 'misfire_lean_fault':
-        return {
-          '00': 0,
-          '01': 0,
-          '0C': 735 + waveA * 78 + Math.sin(t * 4.5) * 32,
-          '0D': 0,
-          '05': Math.round(87 + waveB * 1),
-          '11': Number((15.2 + waveA * 1.8).toFixed(1)),
-          '0F': Math.round(35 + waveB * 1),
-          '04': Number((31.5 + waveA * 4.5).toFixed(1)),
-          '0B': Math.round(41 + waveA * 5),
-          '10': Number((4.1 + waveA * 0.6).toFixed(2)),
-        };
-      case 'thermostat_catalyst_fault':
-        return {
-          '00': 0,
-          '01': 0,
-          '0C': 1420 + waveA * 140,
-          '0D': Math.round(44 + waveB * 5),
-          '05': Math.round(67 + waveA * 1.5), // Below normal 85-95C thermostat threshold
-          '11': Number((21.0 + waveA * 3.0).toFixed(1)),
-          '0F': Math.round(31 + waveB * 1),
-          '04': Number((38.0 + waveA * 5.0).toFixed(1)),
-          '0B': Math.round(54 + waveA * 4),
-          '10': Number((13.4 + waveA * 1.9).toFixed(2)),
-        };
-      case 'nominal_idle':
-      default:
-        return {
-          '00': 0,
-          '01': 0,
-          '0C': 760 + waveA * 22 + waveB * 10,
-          '0D': 0,
-          '05': Math.round(88 + waveB * 1),
-          '11': Number((13.3 + waveA * 0.8).toFixed(1)),
-          '0F': Math.round(32 + waveB * 1),
-          '04': Number((22.4 + waveA * 1.6).toFixed(1)),
-          '0B': Math.round(33 + waveA * 2),
-          '10': Number((3.45 + waveA * 0.25).toFixed(2)),
-        };
-    }
-  }
-
-  private encodePidDataBytes(pid: PidCode, value: number): string[] {
-    switch (pid) {
-      case '04':
-      case '11': {
-        const a = Math.round((value * 255) / 100);
-        return [toHexByte(a)];
-      }
-      case '05':
-      case '0F': {
-        const a = Math.round(value + 40);
-        return [toHexByte(a)];
-      }
-      case '0B':
-      case '0D': {
-        return [toHexByte(value)];
-      }
-      case '0C': {
-        const scaled = Math.max(0, Math.round(value * 4));
-        const a = (scaled >> 8) & 0xff;
-        const b = scaled & 0xff;
-        return [toHexByte(a), toHexByte(b)];
-      }
-      case '10': {
-        const scaled = Math.max(0, Math.round(value * 100));
-        const a = (scaled >> 8) & 0xff;
-        const b = scaled & 0xff;
-        return [toHexByte(a), toHexByte(b)];
-      }
-      case '01': {
-        const storedCount = this.activeDtcs.filter((d) => d.status === 'stored').length;
-        const milOn = storedCount > 0 ? 0x80 : 0x00;
-        const count = Math.min(127, storedCount);
-        const isDiesel = this.vehicleProfile.identity.fuelType === 'Diesel';
-        // Byte B: continuous monitors supported (bits 0-2 = 0x07), bit 3 = compression flag
-        const byteB = isDiesel ? 0x0f : 0x07;
-        // Byte C: supported non-continuous monitors
-        // Spark: 0xE5 (Catalyst, Evap, O2, O2 Heater, EGR/VVT)
-        // Compression: 0xEB (NMHC, NOx, Boost, Exhaust Gas Sensor, PM Filter, EGR/VVT; reserved bits 2 & 4 = 0)
-        const byteC = isDiesel ? 0xeb : 0xe5;
-        // Byte D: incomplete monitor flags (e.g. Catalyst incomplete when P0420 present)
-        const hasCatalystFault = this.activeDtcs.some((d) => d.code === 'P0420');
-        const byteD = !isDiesel && hasCatalystFault ? 0x01 : 0x00;
-        return [
-          toHexByte(milOn | count),
-          toHexByte(byteB),
-          toHexByte(byteC),
-          toHexByte(byteD),
-        ];
-      }
-      case '00':
-      default:
-        return this.buildSupportedPidBitmaskBytes();
-    }
-  }
-
-  private buildSupportedPidBitmaskBytes(): string[] {
-    const bytes = [0, 0, 0, 0];
-    for (const pidHex of this.vehicleProfile.capabilities.supportedPids) {
-      const pidNum = parseInt(pidHex, 16);
-      if (pidNum >= 1 && pidNum <= 32) {
-        const zeroBased = pidNum - 1;
-        const byteIdx = Math.floor(zeroBased / 8);
-        const bitIdx = 7 - (zeroBased % 8);
-        bytes[byteIdx] |= 1 << bitIdx;
-      }
-    }
-    return bytes.map(toHexByte);
-  }
-
-  private buildMode01Hex(pid: PidCode): string {
-    if (pid !== '00' && !this.vehicleProfile.capabilities.supportedPids.includes(pid)) {
-      // NRC 0x12: Sub-function / PID not supported
-      return `7F 01 12`;
-    }
-    const state = this.samplePhysicsState();
-    const dataBytes = this.encodePidDataBytes(pid, state[pid] ?? 0);
-    return `41 ${pid} ${dataBytes.join(' ')}`;
-  }
-
-  private buildMode02Hex(pid: string, frameNumber: number): string {
-    if (this.activeDtcs.length === 0) {
-      return 'NO DATA';
-    }
-
-    const normalizedPid = pid.toUpperCase().padStart(2, '0');
-    if (normalizedPid === '02') {
-      if (this.freezeFrameTriggerDtc === null) {
-        return '7F 02 12';
-      }
-      const triggerCode =
-        this.freezeFrameTriggerDtc ??
-        this.activeDtcs.find((d) => d.status === 'stored')?.code ??
-        this.activeDtcs[0]?.code;
-      if (!triggerCode) {
-        return `42 02 ${toHexByte(frameNumber)} 00 00`;
-      }
-      const [hh, ll] = encodeDtcToBytes(triggerCode);
-      return `42 02 ${toHexByte(frameNumber)} ${toHexByte(hh)} ${toHexByte(ll)}`;
-    }
-
-    const sensorPid = normalizedPid as PidCode;
-    if (!this.vehicleProfile.capabilities.supportedPids.includes(sensorPid)) {
-      return '7F 02 12';
-    }
-    // Freeze frame snapshot conditions corresponding to the fault scenario
-    const freezeSnapshot: Record<PidCode, number> =
-      this.scenario === 'thermostat_catalyst_fault'
-        ? {
-            '00': 0,
-            '01': 0,
-            '0C': 1850,
-            '0D': 58,
-            '05': 66,
-            '11': 24.3,
-            '0F': 27,
-            '04': 42.0,
-            '0B': 56,
-            '10': 16.5,
-          }
-        : {
-            '00': 0,
-            '01': 0,
-            '0C': 1620,
-            '0D': 42,
-            '05': 86,
-            '11': 19.6,
-            '0F': 34,
-            '04': 38.4,
-            '0B': 48,
-            '10': 11.8,
-          };
-
-    const dataBytes = this.encodePidDataBytes(sensorPid, freezeSnapshot[sensorPid] ?? 0);
-    return `42 ${sensorPid} ${toHexByte(frameNumber)} ${dataBytes.join(' ')}`;
-  }
-
-  private buildDtcHex(
-    responseHeader: '43' | '47' | '4A',
-    targetStatus: 'stored' | 'pending' | 'permanent'
-  ): string {
-    const matching = this.activeDtcs.filter((d) => d.status === targetStatus);
-    if (matching.length === 0) {
-      return `${responseHeader} 00 00 00`;
-    }
-    const pairs = matching.flatMap((d) =>
-      encodeDtcToBytes(d.code).map((b) => toHexByte(b))
-    );
-    return `${responseHeader} ${toHexByte(matching.length)} ${pairs.join(' ')}`;
-  }
-
-  private getSimulatedCalibrationId(): string | null {
-    const cal = this.vehicleProfile.capabilities.sampleCalibrationId?.trim();
-    if (!cal || cal === 'UNKNOWN-SIM' || cal === 'UNVERIFIED-LOCAL') {
-      return null;
-    }
-    return cal;
-  }
-
-  private buildMode09Hex(pid: string): string {
-    const normalized = pid.toUpperCase().padStart(2, '0');
-    const ecuId = this.vehicleProfile.capabilities.simulatedEcuIdentifier;
-    const calId = this.getSimulatedCalibrationId();
-
-    if (normalized === '00') {
-      const bytes = [0, 0, 0, 0];
-      // PID 01 (VIN message count) & PID 02 if ecuId present; PID 04 if calId present
-      if (ecuId) {
-        bytes[0] |= 0x40; // PID 02 (bit 6 of byte 0)
-      }
-      if (calId) {
-        bytes[0] |= 0x10; // PID 04 (bit 4 of byte 0)
-      }
-      return `49 00 01 ${bytes.map(toHexByte).join(' ')}`;
-    }
-    if (normalized === '02') {
-      if (!ecuId) {
-        return '7F 09 12';
-      }
-      const asciiHex = ecuId
-        .split('')
-        .map((c) => toHexByte(c.charCodeAt(0)))
-        .join(' ');
-      return `49 02 01 ${asciiHex}`;
-    }
-    if (normalized === '04') {
-      if (!calId) {
-        return '7F 09 12';
-      }
-      const calRecords = calId
-        .split(',')
-        .map((part) => part.trim())
-        .filter((part) => part.length > 0);
-      if (calRecords.length === 0) {
-        return '7F 09 12';
-      }
-      const encodedBytes: string[] = [];
-      for (const record of calRecords) {
-        const clipped = record.slice(0, 16);
-        for (let i = 0; i < 16; i++) {
-          const byteVal = i < clipped.length ? clipped.charCodeAt(i) : 0x00;
-          encodedBytes.push(toHexByte(byteVal));
-        }
-      }
-      return `49 04 ${toHexByte(calRecords.length)} ${encodedBytes.join(' ')}`;
-    }
-    return '7F 09 12';
+  public simulateUnexpectedDisconnect(reason?: string): void {
+    this.simulatedTransport.simulateUnexpectedDisconnect(reason);
   }
 }

@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { formatLifecycleLabel } from '../../utils/adapterPresentation';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
 import { OfflineIndicator } from '../pwa/OfflineIndicator';
 
@@ -39,23 +40,22 @@ export const AppShell: React.FC = () => {
   const location = useLocation();
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
-  const connectionState = useAppStore((s) => s.connectionState);
+  const lifecycleState = useAppStore((s) => s.lifecycleState);
+  const adapterInfo = useAppStore((s) => s.adapterInfo);
 
   const pageTitle = getPageTitle(location.pathname);
 
-  const connectionText =
-    connectionState === 'connected'
-      ? 'Simulated Adapter Connected'
-      : connectionState === 'connecting'
-      ? 'Connecting Simulator'
-      : connectionState === 'error'
-      ? 'Simulated Adapter Error'
-      : 'Simulated Adapter Disconnected';
+  const connectionText = formatLifecycleLabel(lifecycleState, adapterInfo.adapterKind);
 
   const connectionColor =
-    connectionState === 'connected'
+    lifecycleState === 'ready'
       ? 'text-emerald-700 dark:text-emerald-400'
-      : connectionState === 'error'
+      : lifecycleState === 'connecting' ||
+        lifecycleState === 'connected' ||
+        lifecycleState === 'initializing' ||
+        lifecycleState === 'disconnecting'
+      ? 'text-blue-700 dark:text-blue-400'
+      : lifecycleState === 'error'
       ? 'text-rose-700 dark:text-rose-400'
       : 'text-slate-600 dark:text-slate-400';
 

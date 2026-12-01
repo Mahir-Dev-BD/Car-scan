@@ -240,4 +240,54 @@ describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
     expect(decodedUnknown.triggerDtc).toBeNull();
     expect(decodedUnknown.quality).toBe('unsupported');
   });
+
+  it('integrates with TransportBackedAdapter lifecycle, protocol identification, unexpected disconnect, and safety guards', async () => {
+    const adapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      scenario: 'nominal_idle',
+      latencyMs: 5,
+    });
+
+    expect(adapter.getLifecycleState()).toBe('disconnected');
+    expect(adapter.getInfo().adapterKind).toBe('simulated');
+    expect(adapter.getInfo().isSimulated).toBe(true);
+    expect(adapter.getProtocolIdentification().status).toBe('unknown');
+
+    const lifecycleHistory: string[] = [];
+    const unsub = adapter.onLifecycleChange((state) => lifecycleHistory.push(state));
+
+    await adapter.connect();
+    expect(adapter.getLifecycleState()).toBe('ready');
+    expect(lifecycleHistory).toEqual(['connecting', 'connected', 'initializing', 'ready']);
+    expect(adapter.getProtocolIdentification().status).toBe('identified');
+    expect(adapter.getProtocolIdentification().protocolId).toBe(
+      'iso_15765_4_can_11bit_500kbps'
+    );
+
+    // Unknown protocol fault injection never falls back to CAN
+    await adapter.disconnect();
+    adapter.setFaultInjection({ forceProtocolUnknown: true });
+    await adapter.connect();
+    expect(adapter.getLifecycleState()).toBe('ready');
+    expect(adapter.getProtocolIdentification().status).toBe('unknown');
+    expect(adapter.getProtocolIdentification().protocolId).toBe('unknown');
+
+    // Unexpected disconnect moves adapter to error and clears ready status
+    adapter.simulateUnexpectedDisconnect('Simulated cable bump');
+    expect(adapter.getLifecycleState()).toBe('error');
+    await expect(
+      adapter.sendRequest({ mode: '01', pid: '0C', rawCommand: '01 0C' })
+    ).rejects.toThrow(AdapterError);
+
+    // Initialization failure test
+    adapter.setFaultInjection({
+      forceProtocolUnknown: false,
+      forceInitializationFailure: true,
+    });
+    await expect(adapter.connect()).rejects.toMatchObject({
+      code: 'INITIALIZATION_FAILED',
+    });
+    expect(adapter.getLifecycleState()).toBe('error');
+    unsub();
+  });
 });

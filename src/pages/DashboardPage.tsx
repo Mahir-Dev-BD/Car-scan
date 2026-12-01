@@ -14,6 +14,12 @@ import {
   useGarageVehicles,
 } from '../hooks/useDiagnosticQueries';
 import { useAppStore } from '../store/useAppStore';
+import {
+  formatAdapterKindLabel,
+  formatLifecycleLabel,
+  formatProtocolStatusText,
+  formatTransportLabel,
+} from '../utils/adapterPresentation';
 import { formatTimestamp } from '../utils/formatters';
 
 export const DashboardPage: React.FC = () => {
@@ -21,7 +27,9 @@ export const DashboardPage: React.FC = () => {
   const { data: sessions = [], isLoading: sessionsLoading } = useDiagnosticSessions();
 
   const selectedVehicleId = useAppStore((s) => s.selectedVehicleId);
-  const connectionState = useAppStore((s) => s.connectionState);
+  const lifecycleState = useAppStore((s) => s.lifecycleState);
+  const adapterInfo = useAppStore((s) => s.adapterInfo);
+  const protocolIdentification = useAppStore((s) => s.protocolIdentification);
   const connectionError = useAppStore((s) => s.connectionError);
   const connectAdapter = useAppStore((s) => s.connectAdapter);
   const disconnectAdapter = useAppStore((s) => s.disconnectAdapter);
@@ -150,9 +158,9 @@ export const DashboardPage: React.FC = () => {
           <div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Adapter Connection State
+                Adapter Lifecycle &amp; Transport
               </span>
-              {connectionState === 'connected' ? (
+              {lifecycleState === 'ready' ? (
                 <PlugZap className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
               ) : (
                 <Plug className="h-4 w-4 text-slate-400" aria-hidden="true" />
@@ -161,17 +169,28 @@ export const DashboardPage: React.FC = () => {
 
             <div className="mt-3">
               <p className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                {connectionState === 'connected'
-                  ? 'Connected (Simulated)'
-                  : connectionState === 'connecting'
-                  ? 'Connecting...'
-                  : connectionState === 'error'
-                  ? 'Connection Error (Simulated)'
-                  : 'Disconnected'}
+                {formatLifecycleLabel(lifecycleState, adapterInfo.adapterKind)}
               </p>
-              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                Interface: KurumaDiag Simulated OBD-II Adapter (ISO 15765-4 CAN)
-              </p>
+              <dl className="mt-2.5 space-y-1 text-xs text-slate-600 dark:text-slate-400">
+                <div className="flex items-center justify-between gap-2">
+                  <dt>Adapter Type:</dt>
+                  <dd className="font-medium text-slate-900 dark:text-slate-200">
+                    {formatAdapterKindLabel(adapterInfo.adapterKind)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt>Transport:</dt>
+                  <dd className="font-mono text-[11px] text-slate-900 dark:text-slate-200">
+                    {formatTransportLabel(adapterInfo.transport)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt>Protocol:</dt>
+                  <dd className="truncate font-mono text-[11px] text-slate-900 dark:text-slate-200">
+                    {formatProtocolStatusText(protocolIdentification)}
+                  </dd>
+                </div>
+              </dl>
               {connectionError && (
                 <p className="mt-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-200">
                   {connectionError}
@@ -181,7 +200,9 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="mt-4 flex items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
-            {connectionState === 'connected' ? (
+            {lifecycleState === 'ready' ||
+            lifecycleState === 'connected' ||
+            lifecycleState === 'initializing' ? (
               <button
                 type="button"
                 onClick={() => void disconnectAdapter()}
@@ -192,11 +213,17 @@ export const DashboardPage: React.FC = () => {
             ) : (
               <button
                 type="button"
-                disabled={connectionState === 'connecting'}
+                disabled={
+                  lifecycleState === 'connecting' || lifecycleState === 'disconnecting'
+                }
                 onClick={() => void connectAdapter()}
                 className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200"
               >
-                {connectionState === 'connecting' ? 'Connecting...' : 'Connect Simulator'}
+                {lifecycleState === 'connecting'
+                  ? 'Connecting...'
+                  : lifecycleState === 'disconnecting'
+                  ? 'Disconnecting...'
+                  : 'Connect Simulator'}
               </button>
             )}
             <Link

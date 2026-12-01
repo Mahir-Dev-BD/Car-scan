@@ -1,45 +1,92 @@
-# KurumaDiag — Japanese Automotive Diagnostic Platform (Milestone 2)
+# KurumaDiag — Japanese Automotive Diagnostic Platform (Milestone 3A)
 
 KurumaDiag is an offline-capable Progressive Web Application (PWA) and modular TypeScript workspace for OBD-II automotive diagnostics and vehicle compatibility intelligence, targeting Japanese domestic (`JDM`), Bangladeshi reconditioned import (`BD_IMPORT`), and international export (`GLOBAL`) vehicles.
 
 > **Important Scope & Simulation Notice**
-> - All diagnostic exchanges, ECU responses, DTCs, freeze-frame snapshots, and seeded vehicle fixtures in Milestones 1–2 are **simulated** in-memory via `@kurumadiag/simulator`.
-> - Physical OBD-II hardware adapters (Bluetooth, Web Serial, ESP32), AI fault diagnosis, and manufacturer-specific proprietary ECU protocols are **not** implemented in this milestone.
-> - Sample vehicle profiles are development fixtures (`simulated_example`) or user-entered unverified profiles (`unverified`) and do **not** represent verified real-world vehicle compatibility claims.
+> - **No physical adapter or vehicle communication has been implemented or verified in Milestone 3A.**
+> - All diagnostic exchanges, ECU responses, DTCs, freeze-frame snapshots, protocol identifications, and seeded vehicle fixtures remain **simulated** in-memory via `SimulatedTransport` and `SimulatedObdAdapter`.
+> - Web Serial drivers, Web Bluetooth drivers, ESP32 firmware, OEM proprietary protocols, UDS write routines, and AI fault diagnosis are **not** implemented in Milestone 3A.
+> - Sample vehicle profiles are development fixtures (`simulated_example`) or user-entered unverified profiles (`unverified`) and do **not** represent verified real-world compatibility claims.
 
 ## Architecture
 
-- `src/` — React 19 + TypeScript + Vite + Tailwind CSS v4 + Zustand + TanStack Query + Dexie v3 (IndexedDB) + Apache ECharts + Workbox PWA frontend, including cascading Vehicle Discovery (`My Garage`) and Vehicle Compatibility Detail views (`/garage/:id`).
-- `packages/diagnostic-core` — Raw hex frame validation, SAE J1979 Mode `01`/`02`/`03`/`07`/`0A`/`09` decoders, structured PID `01` monitor readiness decoder, ISO 3779 VIN vs non-standard identifier validation, and Zod schemas.
-- `packages/vehicle-data` — Normalized vehicle intelligence model separating Manufacturers (all 9 Japanese brands), Models, Generations, Model-Year Ranges, Market Variants (`JDM`, `BD_IMPORT`, `GLOBAL`), Engine Configurations, Transmission Configurations, ECU Profiles, Diagnostic Capability Profiles, and Compatibility Evidence provenance, plus `classifyVehicleIdentifier` and `discoverVehicleVariants`.
-- `packages/adapter-interface` — Transport-agnostic `DiagnosticAdapter` contract.
-- `packages/simulator` — Deterministic `SimulatedObdAdapter` with fault-injection controls (timeouts, malformed frames, ECU `7F` negative responses, connection failures).
+Diagnostic execution flows through a hardware-independent adapter and transport pipeline:
+
+```text
+Diagnostic Runner (src/services/diagnosticRunner.ts)
+  → DiagnosticAdapter / TransportBackedAdapter (@kurumadiag/adapter-interface)
+  → Safety Allowlist + SerializedRequestQueue + AdapterLifecycleMachine
+  → DiagnosticTransport (@kurumadiag/adapter-interface)
+  → SimulatedTransport (@kurumadiag/simulator) [or future physical Web Serial / Web BLE / Bridge transport]
+```
+
+### Packages
+
+- `src/` — React 19 + TypeScript + Vite + Tailwind CSS v4 + Zustand + TanStack Query + Dexie v3 (IndexedDB) + Apache ECharts + Workbox PWA frontend, including Vehicle Discovery (`My Garage`), Compatibility Detail (`/garage/:id`), and live lifecycle/protocol state indicators.
+- `packages/adapter-interface` — Hardware-independent `DiagnosticTransport` and `DiagnosticAdapter` contracts, `TransportBackedAdapter`, 7-state `AdapterLifecycleMachine`, FIFO `SerializedRequestQueue` with epoch isolation and `AbortSignal` cancellation, explicit `ProtocolIdentificationResult` probes, Zod schemas, and read-only OBD-II command safety allowlisting.
+- `packages/simulator` — `SimulatedTransport` (implementing `DiagnosticTransport`) and `SimulatedObdAdapter` (extending `TransportBackedAdapter`) with deterministic vehicle physics, fault injection, unexpected disconnect simulation, and simulation-only Mode `04` clearing.
+- `packages/diagnostic-core` — Raw hex frame validation, SAE J1979 Mode `01`/`02`/`03`/`07`/`0A`/`09` decoders, structured PID `01` monitor readiness decoder, ISO 3779 VIN vs non-standard identifier validation, protocol-aware DTC decoding without implicit CAN assumptions, and Zod schemas.
+- `packages/vehicle-data` — Normalized vehicle intelligence model separating Manufacturers (all 9 Japanese brands), Models, Generations, Model-Year Ranges, Market Variants (`JDM`, `BD_IMPORT`, `GLOBAL`), Engine/Transmission/ECU Configurations, Diagnostic Capability Profiles, and Compatibility Evidence provenance.
 - `backend/` — Minimal FastAPI + Pydantic + PostgreSQL session scaffold (`GET /api/health`).
+
+## Adapter Lifecycle State Machine
+
+`AdapterLifecycleMachine` enforces explicit state transitions and connection-epoch isolation (`connectionEpoch`) so stale connection attempts cannot overwrite newer connections:
+
+```text
+disconnected → connecting → connected → initializing → ready → disconnecting → disconnected
+                     ↘          ↘            ↘           ↘            ↘
+                                              error ──────────────────→ connecting / disconnecting / disconnected
+```
+
+- Requests are blocked whenever lifecycle state is not `ready`.
+- Duplicate `connect()` calls while connecting, initializing, ready, or disconnecting are rejected with `INVALID_TRANSITION`.
+- Pending and queued requests are aborted immediately with `DISCONNECTED_DURING_REQUEST` on explicit disconnect or unexpected transport drop.
+- Transport-level failures (`TIMEOUT`, `CANCELLED`, `NOT_CONNECTED`, `DISCONNECTED_DURING_REQUEST`, `TRANSPORT_ERROR`) remain strictly separated from valid communication exchanges that return ECU negative responses (`7F ...`) or malformed ECU frames.
+
+## Protocol Identification
+
+`ProtocolIdentificationResult` represents:
+
+- `ISO 15765-4 CAN (11-bit, 500 kbps)`
+- `ISO 15765-4 CAN (29-bit, 500 kbps)`
+- `ISO 15765-4 CAN (11-bit, 250 kbps)`
+- `ISO 15765-4 CAN (29-bit, 250 kbps)`
+- `ISO 9141-2`
+- `ISO 14230-4 KWP2000`
+- `Unknown`
+- `Unsupported`
+
+Protocol identification distinguishes adapter-reported capabilities (`adapterReportedCapabilities`) from a protocol actually verified through an ECU probe exchange (`source: 'ecu_exchange'`). Failed, timed-out, or unrecognized probes preserve `Unknown` or `Unsupported` and never silently fall back to CAN.
+
+## Safety & Read-Only Constraints
+
+`validateSafeDiagnosticRequest` enforces a strict allowlist of standard SAE J1979 OBD-II requests (`01`, `02`, `03`, `07`, `09`, `0A`) and rejects arbitrary raw commands, AT injections, UDS write routines, security access, and raw CAN frames. Mode `04` DTC clearing is strictly restricted to adapters whose metadata declares `adapterKind: 'simulated'` and `isSimulated: true`.
+
+## Future Browser Hardware Transport Constraints
+
+The transport contract is designed to accommodate future Web Serial, Web Bluetooth, and external bridge transports without changing `diagnosticRunner.ts`:
+
+- **Web Serial** (future): Requires supported Chromium-based desktop browser implementations, explicit user permission via a user-initiated gesture, and a secure HTTPS context in deployment; it is not universally available across browsers or mobile platforms.
+- **Web Bluetooth** (future): Requires supported browser implementations, explicit user permission and user interaction, and a secure HTTPS context; browser and OS support is limited, and **iOS Safari is not supported**.
+
+## What Is Simulated vs Physically Tested
+
+- **Simulated & unit-tested**: Transport lifecycle transitions, serialized FIFO request queueing, cancellation, timeouts, disconnect-while-pending, unexpected disconnect recovery, protocol identification probes (including unknown/unsupported states), safety command allowlist enforcement, raw-hex OBD-II decoders, IndexedDB persistence, and simulator scenarios.
+- **Not implemented or tested**: Any physical OBD-II adapter, ESP32/TWAI CAN transceiver, K-Line hardware, Web Serial/Web Bluetooth I/O, or real vehicle ECU communication.
 
 ## Prerequisites & Package Manager
 
 This repository uses **`bun`** (`bun.lock` is committed at the repository root). Avoid generating `package-lock.json` or `pnpm-lock.yaml` so the lockfile stays consistent.
 
-- Bun `>= 1.1` (or Node.js `>= 20` if running scripts after dependencies are installed)
+- Bun `>= 1.1`
 - Python `>= 3.11` (optional, only if running the `backend/` FastAPI scaffold)
 
 ## Installation & Running
 
-Install workspace dependencies using Bun:
-
 ```bash
-bun install
-```
-
-Start the development server (port `3000`):
-
-```bash
+bun install --frozen-lockfile
 bun run dev
-```
-
-Run tests, type-checking, and production build:
-
-```bash
 bun run test
 bun run lint
 bun run build
