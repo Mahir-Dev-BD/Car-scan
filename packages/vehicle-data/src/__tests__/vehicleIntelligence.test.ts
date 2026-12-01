@@ -846,7 +846,7 @@ describe('Milestone 2.1: Vehicle Intelligence & Data Integrity', () => {
         )
       ).toBe(true);
 
-      // 4. Proper vehicle_specific evidence backs partially_verified cleanly
+      // 4. Proper vehicle_specific evidence with traceable testRecordRef backs partially_verified cleanly
       const properlyBackedPartial = validateCatalogIntegrity({
         ...VEHICLE_CATALOG_DATASET,
         evidence: [
@@ -855,6 +855,7 @@ describe('Milestone 2.1: Vehicle Intelligence & Data Integrity', () => {
             id: 'ev-nze161-bench-check',
             sourceName: 'NZE161 Bench ECU Capture',
             sourceUrl: null,
+            testRecordRef: 'LOG-NZE161-20261201-01',
             sourceType: 'field_observation',
             evidenceScope: 'vehicle_specific',
             dateChecked: '2026-12-01',
@@ -874,6 +875,51 @@ describe('Milestone 2.1: Vehicle Intelligence & Data Integrity', () => {
         ),
       });
       expect(properlyBackedPartial.valid).toBe(true);
+
+      // 5. Field observation without traceable testRecordRef/sourceUrl is rejected
+      expect(() =>
+        CompatibilityEvidenceRecordSchema.parse({
+          id: 'ev-missing-traceable-ref',
+          sourceName: 'Unreferenced Field Claim',
+          sourceUrl: null,
+          testRecordRef: null,
+          sourceType: 'field_observation',
+          evidenceScope: 'vehicle_specific',
+          dateChecked: '2026-12-01',
+          verificationStatus: 'partially_verified',
+          supportedClaim: 'Unreferenced observation without test log ID or URL.',
+          notes: null,
+        })
+      ).toThrow();
+
+      // 6. Partially verified claim backed by field observation missing dateChecked or testRecordRef fails catalog integrity
+      const unreferencedFieldPartial = validateCatalogIntegrity({
+        ...VEHICLE_CATALOG_DATASET,
+        evidence: [
+          ...VEHICLE_CATALOG_DATASET.evidence,
+          {
+            id: 'ev-nze161-unreferenced',
+            sourceName: 'NZE161 Unreferenced Observation',
+            sourceUrl: null,
+            sourceType: 'field_observation',
+            evidenceScope: 'vehicle_specific',
+            dateChecked: null,
+            verificationStatus: 'partially_verified',
+            supportedClaim: 'Missing dateChecked and testRecordRef.',
+            notes: null,
+          },
+        ],
+        capabilityProfiles: VEHICLE_CATALOG_DATASET.capabilityProfiles.map((c) =>
+          c.id === 'cap-corolla-nze161-bd'
+            ? {
+                ...c,
+                compatibilityStatus: 'partially_verified',
+                evidenceIds: ['ev-nze161-unreferenced'],
+              }
+            : c
+        ),
+      });
+      expect(unreferencedFieldPartial.valid).toBe(false);
     });
   });
 });

@@ -105,11 +105,60 @@ export function encodeDtcToBytes(code: string): [number, number] {
   return [highByte, lowByte];
 }
 
-export type DtcProtocolFormat = 'iso15765_count' | 'j1850_unprefixed';
+export type DtcProtocolFormat =
+  | 'iso15765_count'
+  | 'j1850_unprefixed'
+  | 'unsupported'
+  | 'unknown';
+
+export interface DtcProtocolResolution {
+  format: DtcProtocolFormat;
+  supported: boolean;
+  protocol: string;
+  reason?: string;
+}
+
+export function resolveDtcProtocolFormat(
+  protocol: string | null | undefined
+): DtcProtocolResolution {
+  const normalized = (protocol ?? '').trim();
+  if (!normalized || /\bunknown\b/i.test(normalized)) {
+    return {
+      format: 'unknown',
+      supported: false,
+      protocol: normalized || 'Unknown',
+      reason:
+        'Unknown negotiated protocol: cannot determine Mode 03/07/0A DTC response framing format',
+    };
+  }
+
+  if (/iso\s*15765/i.test(normalized) || /\bcan\b/i.test(normalized)) {
+    return {
+      format: 'iso15765_count',
+      supported: true,
+      protocol: normalized,
+    };
+  }
+
+  if (/j1850|iso\s*9141|iso\s*14230|kwp/i.test(normalized)) {
+    return {
+      format: 'j1850_unprefixed',
+      supported: true,
+      protocol: normalized,
+    };
+  }
+
+  return {
+    format: 'unsupported',
+    supported: false,
+    protocol: normalized,
+    reason: `Unsupported negotiated protocol "${normalized}" for Mode 03/07/0A DTC decoding`,
+  };
+}
 
 export interface DtcParseResult {
   dtcs: DtcRecord[];
-  quality: 'valid' | 'malformed' | 'ecu_error' | 'no_data';
+  quality: 'valid' | 'malformed' | 'ecu_error' | 'no_data' | 'unsupported';
   rawHex: string;
   rawBytes: number[];
   declaredCount: number | null;
@@ -123,6 +172,25 @@ export function parseDtcResponse(
   format: DtcProtocolFormat = 'iso15765_count'
 ): DtcParseResult {
   const cleaned = rawHex.trim().replace(/\s+/g, ' ').toUpperCase();
+
+  if (format === 'unsupported' || format === 'unknown') {
+    const tokens = cleaned ? cleaned.split(' ') : [];
+    const bytes = tokens.every((t) => /^[0-9A-F]{2}$/.test(t))
+      ? tokens.map((t) => parseInt(t, 16))
+      : [];
+    return {
+      dtcs: [],
+      quality: 'unsupported',
+      rawHex: cleaned,
+      rawBytes: bytes,
+      declaredCount: null,
+      errorReason:
+        format === 'unknown'
+          ? 'Unknown protocol format: Mode 03/07/0A DTC parsing skipped rather than assuming ISO 15765-4 CAN'
+          : 'Unsupported protocol format: Mode 03/07/0A DTC parsing is not supported for this protocol',
+    };
+  }
+
   if (!cleaned) {
     return {
       dtcs: [],

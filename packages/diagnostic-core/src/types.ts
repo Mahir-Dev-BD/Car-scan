@@ -108,14 +108,33 @@ export type Mode09IdentifierStatus =
   | 'error'
   | 'not_queried';
 
+export type CalibrationIdStatus =
+  | 'valid'
+  | 'unavailable'
+  | 'unsupported'
+  | 'malformed'
+  | 'error'
+  | 'not_queried';
+
+export interface Mode09RawResponseRecord {
+  pid: string;
+  requestHex: string;
+  responseHex: string;
+  quality: DataQuality;
+  source: 'ecu_response' | 'no_response';
+}
+
 export interface VehicleInfoData {
   standardVin: string | null;
   ecuReportedIdentifier: string | null;
   identifierStatus: Mode09IdentifierStatus;
   identifierValidationError?: string;
   calibrationId: string | null;
+  calibrationIdStatus?: CalibrationIdStatus;
+  calibrationIdNote?: string;
   ecuName: string | null;
   rawResponses: string[];
+  rawResponseDetails?: Mode09RawResponseRecord[];
 }
 
 export interface RawDiagnosticExchange {

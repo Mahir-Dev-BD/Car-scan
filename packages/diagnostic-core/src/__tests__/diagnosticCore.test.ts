@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   decodeDtcPair,
+  decodeMode02TriggerDtc,
+  decodeMode09CalibrationIdResponse,
+  decodeMode09SupportedPidsBitmask,
   decodeMode09VinResponse,
   decodePid01DataBytes,
   decodePidResponse,
   decodeSupportedPidsBitmask,
   parseDtcResponse,
   parseFreezeFrameEntries,
+  resolveDtcProtocolFormat,
 } from '@kurumadiag/diagnostic-core';
 
 describe('OBD-II PID decoding', () => {
@@ -268,15 +272,51 @@ describe('Mode 03 / 07 / 0A DTC response parsing', () => {
     expect(invalidHex.quality).toBe('malformed');
     expect(invalidHex.dtcs).toEqual([]);
   });
+
+  it('resolves protocol formats explicitly and rejects unsupported/unknown protocols without assuming CAN', () => {
+    expect(resolveDtcProtocolFormat('ISO 15765-4 CAN (11-bit, 500 kbps)')).toMatchObject({
+      format: 'iso15765_count',
+      supported: true,
+    });
+    expect(resolveDtcProtocolFormat('ISO 9141-2')).toMatchObject({
+      format: 'j1850_unprefixed',
+      supported: true,
+    });
+    expect(resolveDtcProtocolFormat('SAE J1850 PWM')).toMatchObject({
+      format: 'j1850_unprefixed',
+      supported: true,
+    });
+    expect(resolveDtcProtocolFormat('Unknown')).toMatchObject({
+      format: 'unknown',
+      supported: false,
+    });
+    expect(resolveDtcProtocolFormat('JOBD-Proprietary-Legacy')).toMatchObject({
+      format: 'unsupported',
+      supported: false,
+    });
+
+    const j1850Parsed = parseDtcResponse('03', '43 03 01 01 71', 'ECU', 'j1850_unprefixed');
+    expect(j1850Parsed.quality).toBe('valid');
+    expect(j1850Parsed.dtcs.map((d) => d.code)).toEqual(['P0301', 'P0171']);
+
+    const unsupportedRes = parseDtcResponse('03', '43 01 03 01', 'ECU', 'unsupported');
+    expect(unsupportedRes.quality).toBe('unsupported');
+    expect(unsupportedRes.dtcs).toEqual([]);
+
+    const unknownRes = parseDtcResponse('03', '43 01 03 01', 'ECU', 'unknown');
+    expect(unknownRes.quality).toBe('unsupported');
+    expect(unknownRes.dtcs).toEqual([]);
+  });
 });
 
-describe('Mode 09 identifier validation', () => {
+describe('Mode 09 identifier, calibration ID, and Mode 02 trigger DTC decoding', () => {
   it('accepts a valid 17-character ISO 3779 VIN', () => {
     // JTNBF4HK1L3091842
     const hex =
       '49 02 01 4A 54 4E 42 46 34 48 4B 31 4C 33 30 39 31 38 34 32';
     const res = decodeMode09VinResponse(hex);
     expect(res.quality).toBe('valid');
+    expect(res.responseValid).toBe(true);
     expect(res.identifierStatus).toBe('valid_standard_vin');
     expect(res.standardVin).toBe('JTNBF4HK1L3091842');
     expect(res.ecuReportedIdentifier).toBe('JTNBF4HK1L3091842');
@@ -284,16 +324,28 @@ describe('Mode 09 identifier validation', () => {
     expect(res.rawBytes.length).toBe(20);
   });
 
-  it('preserves Japanese frame number as ecuReportedIdentifier without misrepresenting it as standardVin', () => {
+  it('marks valid non-standard JDM frame identifier response as quality valid without misrepresenting it as standardVin', () => {
     // NZE161-1048219 (14 chars)
     const hex = '49 02 01 4E 5A 45 31 36 31 2D 31 30 34 38 32 31 39';
     const res = decodeMode09VinResponse(hex);
-    expect(res.quality).toBe('malformed');
+    expect(res.quality).toBe('valid');
+    expect(res.responseValid).toBe(true);
     expect(res.standardVin).toBeNull();
     expect(res.ecuReportedIdentifier).toBe('NZE161-1048219');
     expect(res.identifierStatus).toBe('non_standard_identifier');
+    expect(res.classificationNote).toMatch(/non-standard identifier/i);
     expect(res.rawHex).toBe(hex);
     expect(res.rawBytes.length).toBe(17);
+  });
+
+  it('rejects non-standard identifiers containing invalid symbol garbage as malformed', () => {
+    // NZE161*BAD
+    const badSymbol = '49 02 01 4E 5A 45 31 36 31 2A 42 41 44';
+    const res = decodeMode09VinResponse(badSymbol);
+    expect(res.quality).toBe('malformed');
+    expect(res.responseValid).toBe(false);
+    expect(res.standardVin).toBeNull();
+    expect(res.identifierStatus).toBe('invalid_vin_format');
   });
 
   it('rejects 17-char strings containing disallowed ISO 3779 characters (I, O, Q, symbols)', () => {
@@ -302,6 +354,7 @@ describe('Mode 09 identifier validation', () => {
       '49 02 01 4A 54 4E 42 46 34 48 4B 4F 4C 33 30 39 31 38 34 32';
     const res = decodeMode09VinResponse(withO);
     expect(res.quality).toBe('malformed');
+    expect(res.responseValid).toBe(false);
     expect(res.standardVin).toBeNull();
     expect(res.ecuReportedIdentifier).toBe('JTNBF4HKOL3091842');
     expect(res.identifierStatus).toBe('invalid_vin_format');
@@ -313,6 +366,7 @@ describe('Mode 09 identifier validation', () => {
       '49 02 02 4A 54 4E 42 46 34 48 4B 31 4C 33 30 39 31 38 34 32';
     expect(decodeMode09VinResponse(badCount).standardVin).toBeNull();
     expect(decodeMode09VinResponse(badCount).identifierStatus).toBe('invalid_vin_format');
+    expect(decodeMode09VinResponse(badCount).quality).toBe('malformed');
 
     // Wrong PID header (49 04)
     expect(decodeMode09VinResponse('49 04 01 31 32 33').standardVin).toBeNull();
@@ -326,11 +380,57 @@ describe('Mode 09 identifier validation', () => {
     // Unsupported negative response
     const neg = decodeMode09VinResponse('7F 09 12');
     expect(neg.quality).toBe('unsupported');
+    expect(neg.responseValid).toBe(false);
     expect(neg.identifierStatus).toBe('unsupported');
     expect(neg.standardVin).toBeNull();
   });
 
-  it('parses Mode 02 freeze-frame entries', () => {
+  it('decodes Mode 09 PID 00 bitmask and Mode 09 PID 04 calibration ID responses', () => {
+    const bitmask = decodeMode09SupportedPidsBitmask('49 00 01 50 00 00 00');
+    expect(bitmask.ok).toBe(true);
+    expect(bitmask.supportedPids).toEqual(['02', '04']);
+
+    expect(decodeMode09SupportedPidsBitmask('7F 09 11').quality).toBe('unsupported');
+
+    // 89663-12J40-SIM with trailing 0x00 padding
+    const calHex = '49 04 01 38 39 36 36 33 2D 31 32 4A 34 30 2D 53 49 4D 00 00';
+    const cal = decodeMode09CalibrationIdResponse(calHex);
+    expect(cal.quality).toBe('valid');
+    expect(cal.responseValid).toBe(true);
+    expect(cal.calibrationId).toBe('89663-12J40-SIM');
+    expect(cal.calibrationIdStatus).toBe('valid');
+
+    const unsupportedCal = decodeMode09CalibrationIdResponse('7F 09 12');
+    expect(unsupportedCal.calibrationId).toBeNull();
+    expect(unsupportedCal.calibrationIdStatus).toBe('unsupported');
+
+    const noDataCal = decodeMode09CalibrationIdResponse('NO DATA');
+    expect(noDataCal.calibrationId).toBeNull();
+    expect(noDataCal.calibrationIdStatus).toBe('unavailable');
+
+    const malformedCal = decodeMode09CalibrationIdResponse('49 04 01');
+    expect(malformedCal.calibrationId).toBeNull();
+    expect(malformedCal.calibrationIdStatus).toBe('malformed');
+  });
+
+  it('decodes Mode 02 PID 02 trigger DTC and parses Mode 02 freeze-frame entries', () => {
+    const trigger = decodeMode02TriggerDtc('42 02 00 01 71');
+    expect(trigger.quality).toBe('valid');
+    expect(trigger.triggerDtc).toBe('P0171');
+    expect(trigger.frameNumber).toBe(0);
+
+    const zeroTrigger = decodeMode02TriggerDtc('42 02 00 00 00');
+    expect(zeroTrigger.quality).toBe('valid');
+    expect(zeroTrigger.triggerDtc).toBeNull();
+
+    const unsupportedTrigger = decodeMode02TriggerDtc('7F 02 12');
+    expect(unsupportedTrigger.quality).toBe('unsupported');
+    expect(unsupportedTrigger.triggerDtc).toBeNull();
+
+    const malformedTrigger = decodeMode02TriggerDtc('42 02 00 03');
+    expect(malformedTrigger.quality).toBe('malformed');
+    expect(malformedTrigger.triggerDtc).toBeNull();
+
     const ff = parseFreezeFrameEntries(
       [
         { pid: '0C', rawHex: '42 0C 00 19 50' },

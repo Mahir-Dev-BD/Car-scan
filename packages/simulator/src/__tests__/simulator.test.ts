@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { AdapterError } from '@kurumadiag/adapter-interface';
 import {
+  decodeMode02TriggerDtc,
+  decodeMode09CalibrationIdResponse,
+  decodeMode09SupportedPidsBitmask,
   decodeMode09VinResponse,
   decodePidResponse,
   parseDtcResponse,
@@ -162,5 +165,55 @@ describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
     const decodedBad = decodePidResponse('0C', badRes.rawHex);
     expect(decodedBad.quality).toBe('malformed');
     expect(decodedBad.value).toBeNull();
+  });
+
+  it('responds to Mode 02 PID 02 trigger DTC and Mode 09 PID 00/04 calibration ID requests', async () => {
+    const adapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      scenario: 'misfire_lean_fault',
+      latencyMs: 5,
+    });
+    await adapter.connect();
+
+    // Mode 09 PID 00 bitmask & PID 04 calibration ID
+    const m0900 = await adapter.sendRequest({ mode: '09', pid: '00', rawCommand: '09 00' });
+    const decodedBitmask = decodeMode09SupportedPidsBitmask(m0900.rawHex);
+    expect(decodedBitmask.ok).toBe(true);
+    expect(decodedBitmask.supportedPids).toContain('04');
+
+    const m0904 = await adapter.sendRequest({ mode: '09', pid: '04', rawCommand: '09 04' });
+    const decodedCal = decodeMode09CalibrationIdResponse(m0904.rawHex);
+    expect(decodedCal.quality).toBe('valid');
+    expect(decodedCal.calibrationId).toBe('89663-12J40-SIM');
+
+    // Mode 02 PID 02 reflects custom trigger DTC vs unknown trigger (null)
+    adapter.setSimulatedDtcs(
+      [
+        { code: 'P0301', status: 'stored' },
+        { code: 'P0171', status: 'stored' },
+      ],
+      'P0171'
+    );
+    const triggerRes = await adapter.sendRequest({
+      mode: '02',
+      pid: '02',
+      frameNumber: 0,
+      rawCommand: '02 02 00',
+    });
+    const decodedTrigger = decodeMode02TriggerDtc(triggerRes.rawHex);
+    expect(decodedTrigger.quality).toBe('valid');
+    expect(decodedTrigger.triggerDtc).toBe('P0171');
+
+    adapter.setFreezeFrameTriggerDtc(null);
+    const unknownTriggerRes = await adapter.sendRequest({
+      mode: '02',
+      pid: '02',
+      frameNumber: 0,
+      rawCommand: '02 02 00',
+    });
+    expect(unknownTriggerRes.rawHex).toBe('7F 02 12');
+    const decodedUnknown = decodeMode02TriggerDtc(unknownTriggerRes.rawHex);
+    expect(decodedUnknown.triggerDtc).toBeNull();
+    expect(decodedUnknown.quality).toBe('unsupported');
   });
 });

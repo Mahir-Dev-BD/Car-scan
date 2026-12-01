@@ -144,6 +144,7 @@ export const CompatibilityEvidenceRecordSchema = z
     id: z.string().min(1),
     sourceName: z.string().min(1),
     sourceUrl: z.string().url().nullable(),
+    testRecordRef: z.string().min(1).nullable().optional(),
     sourceType: EvidenceSourceTypeSchema,
     evidenceScope: CompatibilityEvidenceScopeSchema,
     dateChecked: z.string().min(1).nullable(),
@@ -152,6 +153,10 @@ export const CompatibilityEvidenceRecordSchema = z
     notes: z.string().nullable(),
   })
   .superRefine((ev, ctx) => {
+    const hasTestRecordRef =
+      typeof ev.testRecordRef === 'string' && ev.testRecordRef.trim().length > 0;
+    const hasInspectableSupport = ev.sourceUrl !== null || hasTestRecordRef;
+
     if (
       (ev.evidenceScope === 'simulation_fixture' &&
         (ev.sourceType !== 'internal_simulation_fixture' ||
@@ -192,6 +197,33 @@ export const CompatibilityEvidenceRecordSchema = z
       });
     }
 
+    if (ev.sourceType === 'field_observation') {
+      if (ev.evidenceScope !== 'vehicle_specific') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Field observation evidence must carry evidenceScope "vehicle_specific"',
+          path: ['evidenceScope'],
+        });
+      }
+      if (!hasInspectableSupport) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Field observation evidence requires a traceable testRecordRef or sourceUrl',
+          path: ['testRecordRef'],
+        });
+      }
+      if (ev.dateChecked === null && ev.verificationStatus !== 'unverified') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Field observation evidence without a dateChecked must be marked "unverified"',
+          path: ['verificationStatus'],
+        });
+      }
+    }
+
     if (
       ev.sourceType !== 'internal_simulation_fixture' &&
       ev.sourceType !== 'field_observation' &&
@@ -207,28 +239,24 @@ export const CompatibilityEvidenceRecordSchema = z
     }
 
     if (
-      ev.sourceType === 'field_observation' &&
-      ev.dateChecked === null &&
-      ev.verificationStatus !== 'unverified'
+      ev.verificationStatus === 'verified' ||
+      ev.verificationStatus === 'partially_verified'
     ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message:
-          'Field observation evidence without a dateChecked must be marked "unverified"',
-        path: ['verificationStatus'],
-      });
-    }
-
-    if (
-      ev.evidenceScope === 'standards_level' &&
-      (ev.verificationStatus === 'verified' || ev.verificationStatus === 'partially_verified')
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message:
-          'Standards-level evidence alone cannot carry vehicle verification status',
-        path: ['verificationStatus'],
-      });
+      if (ev.evidenceScope !== 'vehicle_specific') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Standards-level or simulation-fixture evidence alone cannot carry vehicle verification status',
+          path: ['verificationStatus'],
+        });
+      } else if (ev.dateChecked === null || !hasInspectableSupport) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Partially verified or verified claims require dateChecked and inspectable supporting evidence (sourceUrl or testRecordRef)',
+          path: ['verificationStatus'],
+        });
+      }
     }
   });
 

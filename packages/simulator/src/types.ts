@@ -32,4 +32,11 @@ export interface SimulatorOptions {
   scenario?: SimulationScenarioId;
   latencyMs?: number;
   faultInjection?: Partial<FaultInjectionConfig>;
+  /**
+   * Optional override for Mode 02 PID 02 trigger DTC.
+   * - undefined: defaults to first stored DTC (if any)
+   * - null: simulates ECU storing freeze-frame sensor data without reporting PID 02 trigger DTC (7F 02 12)
+   * - string: encodes specified DTC code (e.g. 'P0171')
+   */
+  freezeFrameTriggerDtc?: string | null;
 }

@@ -128,6 +128,7 @@ export interface CompatibilityEvidenceRecord {
   id: string;
   sourceName: string;
   sourceUrl: string | null;
+  testRecordRef?: string | null;
   sourceType: EvidenceSourceType;
   evidenceScope: CompatibilityEvidenceScope;
   dateChecked: string | null;

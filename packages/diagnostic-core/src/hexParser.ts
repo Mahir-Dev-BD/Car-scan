@@ -1,5 +1,6 @@
 import { decodePid01DataBytes, PID_DEFINITIONS } from './pids';
 import type {
+  CalibrationIdStatus,
   DataQuality,
   DecodedPidReading,
   Mode09IdentifierStatus,
@@ -18,9 +19,31 @@ export interface ParsedHexFrame {
 
 export interface Mode09VinDecodeResult {
   quality: DataQuality;
+  responseValid: boolean;
   standardVin: string | null;
   ecuReportedIdentifier: string | null;
   identifierStatus: Mode09IdentifierStatus;
+  classificationNote?: string;
+  recordCount: number | null;
+  rawHex: string;
+  rawBytes: number[];
+  errorReason?: string;
+}
+
+export interface Mode09SupportedPidsResult {
+  ok: boolean;
+  quality: DataQuality;
+  supportedPids: string[];
+  rawHex: string;
+  rawBytes: number[];
+  errorReason?: string;
+}
+
+export interface Mode09CalibrationIdDecodeResult {
+  quality: DataQuality;
+  responseValid: boolean;
+  calibrationId: string | null;
+  calibrationIdStatus: CalibrationIdStatus;
   recordCount: number | null;
   rawHex: string;
   rawBytes: number[];
@@ -38,6 +61,7 @@ const KNOWN_ERROR_STRINGS = new Set([
 ]);
 
 const ISO_3779_VIN_REGEX = /^[A-HJ-NPR-Z0-9]{17}$/;
+const NON_STANDARD_IDENTIFIER_REGEX = /^[A-Za-z0-9._/-]+$/;
 
 export function isValidIso3779Vin(candidate: string): boolean {
   return ISO_3779_VIN_REGEX.test(candidate);
@@ -303,12 +327,7 @@ export function decodePidResponse(
   };
 }
 
-export function decodeSupportedPidsBitmask(rawHex: string): string[] {
-  const parsed = parseRawHexFrame(rawHex);
-  if (!parsed.ok || parsed.bytes.length !== 6 || parsed.bytes[0] !== 0x41 || parsed.bytes[1] !== 0x00) {
-    return [];
-  }
-  const data = parsed.bytes.slice(2, 6);
+function decodeBitmaskBytes(data: number[]): string[] {
   const supported: string[] = [];
   for (let byteIndex = 0; byteIndex < 4; byteIndex++) {
     for (let bit = 7; bit >= 0; bit--) {
@@ -321,11 +340,69 @@ export function decodeSupportedPidsBitmask(rawHex: string): string[] {
   return supported;
 }
 
+export function decodeSupportedPidsBitmask(rawHex: string): string[] {
+  const parsed = parseRawHexFrame(rawHex);
+  if (!parsed.ok || parsed.bytes.length !== 6 || parsed.bytes[0] !== 0x41 || parsed.bytes[1] !== 0x00) {
+    return [];
+  }
+  return decodeBitmaskBytes(parsed.bytes.slice(2, 6));
+}
+
+export function decodeMode09SupportedPidsBitmask(rawHex: string): Mode09SupportedPidsResult {
+  const parsed = parseRawHexFrame(rawHex);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      quality: parsed.quality,
+      supportedPids: [],
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: parsed.errorReason,
+    };
+  }
+
+  if (parsed.bytes[0] !== 0x49 || parsed.bytes[1] !== 0x00) {
+    return {
+      ok: false,
+      quality: 'malformed',
+      supportedPids: [],
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: `Unexpected Mode 09 PID 00 response header: ${parsed.normalizedHex}`,
+    };
+  }
+
+  let dataBytes: number[];
+  if (parsed.bytes.length === 7 && parsed.bytes[2] === 0x01) {
+    dataBytes = parsed.bytes.slice(3, 7);
+  } else if (parsed.bytes.length === 6) {
+    dataBytes = parsed.bytes.slice(2, 6);
+  } else {
+    return {
+      ok: false,
+      quality: 'malformed',
+      supportedPids: [],
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: `Unexpected Mode 09 PID 00 payload length (${parsed.bytes.length} bytes)`,
+    };
+  }
+
+  return {
+    ok: true,
+    quality: 'valid',
+    supportedPids: decodeBitmaskBytes(dataBytes),
+    rawHex: parsed.normalizedHex,
+    rawBytes: parsed.bytes,
+  };
+}
+
 export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   const parsed = parseRawHexFrame(rawHex);
   if (!parsed.ok) {
     return {
       quality: parsed.quality,
+      responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: null,
       identifierStatus: parsed.quality === 'unsupported' ? 'unsupported' : 'error',
@@ -339,6 +416,7 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   if (parsed.bytes.length < 3 || parsed.bytes[0] !== 0x49 || parsed.bytes[1] !== 0x02) {
     return {
       quality: 'malformed',
+      responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: null,
       identifierStatus: 'invalid_vin_format',
@@ -353,6 +431,7 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   if (recordCount !== 1) {
     return {
       quality: 'malformed',
+      responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: null,
       identifierStatus: 'invalid_vin_format',
@@ -367,6 +446,7 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   if (payloadBytes.length === 0) {
     return {
       quality: 'malformed',
+      responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: null,
       identifierStatus: 'invalid_vin_format',
@@ -382,6 +462,7 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   if (hasInvalidAscii) {
     return {
       quality: 'malformed',
+      responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: null,
       identifierStatus: 'invalid_vin_format',
@@ -400,6 +481,7 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   if (!rawIdentifier) {
     return {
       quality: 'malformed',
+      responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: null,
       identifierStatus: 'invalid_vin_format',
@@ -411,21 +493,37 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
   }
 
   if (payloadBytes.length !== 17 || rawIdentifier.length !== 17) {
+    if (!NON_STANDARD_IDENTIFIER_REGEX.test(rawIdentifier)) {
+      return {
+        quality: 'malformed',
+        responseValid: false,
+        standardVin: null,
+        ecuReportedIdentifier: rawIdentifier,
+        identifierStatus: 'invalid_vin_format',
+        recordCount,
+        rawHex: parsed.normalizedHex,
+        rawBytes: parsed.bytes,
+        errorReason: `ECU identifier "${rawIdentifier}" contains unexpected non-identifier symbols`,
+      };
+    }
+
     return {
-      quality: 'malformed',
+      quality: 'valid',
+      responseValid: true,
       standardVin: null,
       ecuReportedIdentifier: rawIdentifier,
       identifierStatus: 'non_standard_identifier',
+      classificationNote: `Valid ECU response containing non-standard identifier "${rawIdentifier}" (length ${rawIdentifier.length}; not a 17-character ISO 3779 VIN)`,
       recordCount,
       rawHex: parsed.normalizedHex,
       rawBytes: parsed.bytes,
-      errorReason: `ECU identifier "${rawIdentifier}" has length ${rawIdentifier.length}; a standard ISO 3779 VIN must be exactly 17 characters`,
     };
   }
 
   if (!isValidIso3779Vin(rawIdentifier)) {
     return {
       quality: 'malformed',
+      responseValid: false,
       standardVin: null,
       ecuReportedIdentifier: rawIdentifier,
       identifierStatus: 'invalid_vin_format',
@@ -438,9 +536,124 @@ export function decodeMode09VinResponse(rawHex: string): Mode09VinDecodeResult {
 
   return {
     quality: 'valid',
+    responseValid: true,
     standardVin: rawIdentifier,
     ecuReportedIdentifier: rawIdentifier,
     identifierStatus: 'valid_standard_vin',
+    recordCount,
+    rawHex: parsed.normalizedHex,
+    rawBytes: parsed.bytes,
+  };
+}
+
+export function decodeMode09CalibrationIdResponse(
+  rawHex: string
+): Mode09CalibrationIdDecodeResult {
+  const parsed = parseRawHexFrame(rawHex);
+  if (!parsed.ok) {
+    const status: CalibrationIdStatus =
+      parsed.quality === 'unsupported'
+        ? 'unsupported'
+        : parsed.quality === 'no_data'
+        ? 'unavailable'
+        : parsed.quality === 'malformed'
+        ? 'malformed'
+        : 'error';
+    return {
+      quality: parsed.quality,
+      responseValid: false,
+      calibrationId: null,
+      calibrationIdStatus: status,
+      recordCount: null,
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: parsed.errorReason,
+    };
+  }
+
+  if (parsed.bytes.length < 3 || parsed.bytes[0] !== 0x49 || parsed.bytes[1] !== 0x04) {
+    return {
+      quality: 'malformed',
+      responseValid: false,
+      calibrationId: null,
+      calibrationIdStatus: 'malformed',
+      recordCount: null,
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: `Unexpected Mode 09 PID 04 response header: ${parsed.normalizedHex}`,
+    };
+  }
+
+  const recordCount = parsed.bytes[2];
+  if (recordCount < 1) {
+    return {
+      quality: 'malformed',
+      responseValid: false,
+      calibrationId: null,
+      calibrationIdStatus: 'malformed',
+      recordCount,
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: `Invalid Mode 09 PID 04 record count (${recordCount}); expected at least 1 calibration ID item`,
+    };
+  }
+
+  const payloadBytes = parsed.bytes.slice(3);
+  if (payloadBytes.length === 0) {
+    return {
+      quality: 'malformed',
+      responseValid: false,
+      calibrationId: null,
+      calibrationIdStatus: 'malformed',
+      recordCount,
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: 'Truncated Mode 09 PID 04 payload: missing calibration ID bytes',
+    };
+  }
+
+  // Strip trailing NUL (0x00) padding allowed by SAE J1979 for 16-byte CALID records
+  let endIdx = payloadBytes.length;
+  while (endIdx > 0 && payloadBytes[endIdx - 1] === 0x00) {
+    endIdx -= 1;
+  }
+  const activeBytes = payloadBytes.slice(0, endIdx);
+  if (activeBytes.length === 0 || activeBytes.some((b) => b < 0x20 || b > 0x7e)) {
+    return {
+      quality: 'malformed',
+      responseValid: false,
+      calibrationId: null,
+      calibrationIdStatus: 'malformed',
+      recordCount,
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: 'Mode 09 PID 04 payload contains invalid or non-printable ASCII bytes',
+    };
+  }
+
+  const calibrationId = activeBytes
+    .map((b) => String.fromCharCode(b))
+    .join('')
+    .trim();
+
+  if (!calibrationId) {
+    return {
+      quality: 'malformed',
+      responseValid: false,
+      calibrationId: null,
+      calibrationIdStatus: 'malformed',
+      recordCount,
+      rawHex: parsed.normalizedHex,
+      rawBytes: parsed.bytes,
+      errorReason: 'Mode 09 PID 04 payload decoded to an empty calibration ID',
+    };
+  }
+
+  return {
+    quality: 'valid',
+    responseValid: true,
+    calibrationId,
+    calibrationIdStatus: 'valid',
     recordCount,
     rawHex: parsed.normalizedHex,
     rawBytes: parsed.bytes,

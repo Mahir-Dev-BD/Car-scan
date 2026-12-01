@@ -490,6 +490,10 @@ export const DiagnosticsPage: React.FC = () => {
                 currentScanSession.vehicleInfo.identifierStatus !== 'valid_standard_vin' && (
                   <span>({currentScanSession.vehicleInfo.identifierStatus.replace(/_/g, ' ')})</span>
                 )}{' '}
+              · Calibration ID:{' '}
+              <span className="font-mono">
+                {currentScanSession.vehicleInfo?.calibrationId ?? 'Unavailable'}
+              </span>{' '}
               · {currentScanSession.dtcs.length} DTC(s) ·{' '}
               {currentScanSession.freezeFrames.length} Freeze-Frame(s) · Status:{' '}
               {currentScanSession.status === 'completed'
@@ -499,6 +503,11 @@ export const DiagnosticsPage: React.FC = () => {
             {currentScanSession.vehicleInfo?.identifierValidationError && (
               <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                 Mode 09 validation: {currentScanSession.vehicleInfo.identifierValidationError}
+              </p>
+            )}
+            {currentScanSession.vehicleInfo?.calibrationIdNote && (
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Mode 09 Calibration ID: {currentScanSession.vehicleInfo.calibrationIdNote}
               </p>
             )}
             {savedNoticeId && (

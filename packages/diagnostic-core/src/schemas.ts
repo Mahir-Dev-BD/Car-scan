@@ -109,6 +109,23 @@ export const Mode09IdentifierStatusSchema = z.enum([
   'not_queried',
 ]);
 
+export const CalibrationIdStatusSchema = z.enum([
+  'valid',
+  'unavailable',
+  'unsupported',
+  'malformed',
+  'error',
+  'not_queried',
+]);
+
+export const Mode09RawResponseRecordSchema = z.object({
+  pid: z.string(),
+  requestHex: z.string(),
+  responseHex: z.string(),
+  quality: DataQualitySchema,
+  source: z.enum(['ecu_response', 'no_response']),
+});
+
 export const DiagnosticSessionSchema = z.object({
   id: z.string().min(1),
   vehicleId: z.string().min(1),
@@ -147,8 +164,11 @@ export const DiagnosticSessionSchema = z.object({
       identifierStatus: Mode09IdentifierStatusSchema,
       identifierValidationError: z.string().optional(),
       calibrationId: z.string().nullable(),
+      calibrationIdStatus: CalibrationIdStatusSchema.optional(),
+      calibrationIdNote: z.string().optional(),
       ecuName: z.string().nullable(),
       rawResponses: z.array(z.string()),
+      rawResponseDetails: z.array(Mode09RawResponseRecordSchema).optional(),
     })
     .nullable(),
   pidReadings: z.array(DecodedPidReadingSchema),

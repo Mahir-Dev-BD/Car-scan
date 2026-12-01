@@ -77,6 +77,7 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
   private status: AdapterConnectionState = 'disconnected';
   private listeners = new Set<AdapterStatusListener>();
   private activeDtcs: SimulatedDtcSeed[] = [];
+  private freezeFrameTriggerDtc: string | null | undefined = undefined;
   private simTick = 0;
   private startTimeMs = Date.now();
 
@@ -84,6 +85,7 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
     this.vehicleProfile = options.vehicleProfile;
     this.scenario = options.scenario ?? 'nominal_idle';
     this.latencyMs = options.latencyMs ?? 35;
+    this.freezeFrameTriggerDtc = options.freezeFrameTriggerDtc;
     this.faultInjection = {
       injectTimeout: false,
       injectMalformedFrame: false,
@@ -149,6 +151,18 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
     return [...this.activeDtcs];
   }
 
+  public setSimulatedDtcs(
+    dtcs: SimulatedDtcSeed[],
+    freezeFrameTriggerDtc?: string | null
+  ): void {
+    this.activeDtcs = dtcs.map((d) => ({ ...d }));
+    this.freezeFrameTriggerDtc = freezeFrameTriggerDtc;
+  }
+
+  public setFreezeFrameTriggerDtc(triggerDtc: string | null | undefined): void {
+    this.freezeFrameTriggerDtc = triggerDtc;
+  }
+
   public setFaultInjection(partial: Partial<FaultInjectionConfig>): void {
     this.faultInjection = { ...this.faultInjection, ...partial };
   }
@@ -166,6 +180,9 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
       code: d.code,
       status: d.status === 'permanent' && !supportsMode0A ? 'stored' : d.status,
     }));
+    if (this.scenario === 'nominal_idle' || this.scenario === 'highway_cruise') {
+      this.freezeFrameTriggerDtc = undefined;
+    }
   }
 
   public async connect(options?: AdapterConnectOptions): Promise<void> {
@@ -280,7 +297,7 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
         return this.buildMode01Hex((request.pid ?? '00').toUpperCase() as PidCode);
       case '02':
         return this.buildMode02Hex(
-          (request.pid ?? '0C').toUpperCase() as PidCode,
+          (request.pid ?? '0C').toUpperCase(),
           request.frameNumber ?? 0
         );
       case '03':
@@ -441,11 +458,29 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
     return `41 ${pid} ${dataBytes.join(' ')}`;
   }
 
-  private buildMode02Hex(pid: PidCode, frameNumber: number): string {
+  private buildMode02Hex(pid: string, frameNumber: number): string {
     if (this.activeDtcs.length === 0) {
       return 'NO DATA';
     }
-    if (!this.vehicleProfile.capabilities.supportedPids.includes(pid)) {
+
+    const normalizedPid = pid.toUpperCase().padStart(2, '0');
+    if (normalizedPid === '02') {
+      if (this.freezeFrameTriggerDtc === null) {
+        return '7F 02 12';
+      }
+      const triggerCode =
+        this.freezeFrameTriggerDtc ??
+        this.activeDtcs.find((d) => d.status === 'stored')?.code ??
+        this.activeDtcs[0]?.code;
+      if (!triggerCode) {
+        return `42 02 ${toHexByte(frameNumber)} 00 00`;
+      }
+      const [hh, ll] = encodeDtcToBytes(triggerCode);
+      return `42 02 ${toHexByte(frameNumber)} ${toHexByte(hh)} ${toHexByte(ll)}`;
+    }
+
+    const sensorPid = normalizedPid as PidCode;
+    if (!this.vehicleProfile.capabilities.supportedPids.includes(sensorPid)) {
       return '7F 02 12';
     }
     // Freeze frame snapshot conditions corresponding to the fault scenario
@@ -476,8 +511,8 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
             '10': 11.8,
           };
 
-    const dataBytes = this.encodePidDataBytes(pid, freezeSnapshot[pid] ?? 0);
-    return `42 ${pid} ${toHexByte(frameNumber)} ${dataBytes.join(' ')}`;
+    const dataBytes = this.encodePidDataBytes(sensorPid, freezeSnapshot[sensorPid] ?? 0);
+    return `42 ${sensorPid} ${toHexByte(frameNumber)} ${dataBytes.join(' ')}`;
   }
 
   private buildDtcHex(
@@ -494,10 +529,31 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
     return `${responseHeader} ${toHexByte(matching.length)} ${pairs.join(' ')}`;
   }
 
+  private getSimulatedCalibrationId(): string | null {
+    const cal = this.vehicleProfile.capabilities.sampleCalibrationId?.trim();
+    if (!cal || cal === 'UNKNOWN-SIM' || cal === 'UNVERIFIED-LOCAL') {
+      return null;
+    }
+    return cal;
+  }
+
   private buildMode09Hex(pid: string): string {
     const normalized = pid.toUpperCase().padStart(2, '0');
+    const ecuId = this.vehicleProfile.capabilities.simulatedEcuIdentifier;
+    const calId = this.getSimulatedCalibrationId();
+
+    if (normalized === '00') {
+      const bytes = [0, 0, 0, 0];
+      // PID 01 (VIN message count) & PID 02 if ecuId present; PID 04 if calId present
+      if (ecuId) {
+        bytes[0] |= 0x40; // PID 02 (bit 6 of byte 0)
+      }
+      if (calId) {
+        bytes[0] |= 0x10; // PID 04 (bit 4 of byte 0)
+      }
+      return `49 00 01 ${bytes.map(toHexByte).join(' ')}`;
+    }
     if (normalized === '02') {
-      const ecuId = this.vehicleProfile.capabilities.simulatedEcuIdentifier;
       if (!ecuId) {
         return '7F 09 12';
       }
@@ -508,8 +564,10 @@ export class SimulatedObdAdapter implements DiagnosticAdapter {
       return `49 02 01 ${asciiHex}`;
     }
     if (normalized === '04') {
-      const cal = this.vehicleProfile.capabilities.sampleCalibrationId;
-      const asciiHex = cal
+      if (!calId) {
+        return '7F 09 12';
+      }
+      const asciiHex = calId
         .split('')
         .map((c) => toHexByte(c.charCodeAt(0)))
         .join(' ');

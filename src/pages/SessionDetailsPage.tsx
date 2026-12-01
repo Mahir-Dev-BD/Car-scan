@@ -115,7 +115,7 @@ export const SessionDetailsPage: React.FC = () => {
           {session.vehicleSnapshot.market}
         </p>
 
-        <dl className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 text-xs sm:grid-cols-3 lg:grid-cols-5 dark:border-slate-800">
+        <dl className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 text-xs sm:grid-cols-3 lg:grid-cols-6 dark:border-slate-800">
           <div>
             <dt className="text-slate-500 dark:text-slate-400">Scenario</dt>
             <dd className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
@@ -148,6 +148,17 @@ export const SessionDetailsPage: React.FC = () => {
             {session.vehicleInfo?.identifierValidationError && (
               <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                 {session.vehicleInfo.identifierValidationError}
+              </p>
+            )}
+          </div>
+          <div>
+            <dt className="text-slate-500 dark:text-slate-400">Calibration ID (Mode 09 PID 04)</dt>
+            <dd className="mt-0.5 font-mono text-slate-900 dark:text-slate-100">
+              {session.vehicleInfo?.calibrationId ?? 'Unavailable'}
+            </dd>
+            {session.vehicleInfo?.calibrationIdNote && (
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                {session.vehicleInfo.calibrationIdNote}
               </p>
             )}
           </div>

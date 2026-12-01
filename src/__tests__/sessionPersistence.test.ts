@@ -1,5 +1,11 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
+import type {
+  AdapterInfo,
+  DiagnosticAdapter,
+  DiagnosticRequest,
+  DiagnosticResponse,
+} from '@kurumadiag/adapter-interface';
 import {
   resolveVehicleProfile,
   SIMULATED_JAPANESE_VEHICLES,
@@ -114,6 +120,11 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
     expect(jdmSession.vehicleInfo?.standardVin).toBeNull();
     expect(jdmSession.vehicleInfo?.ecuReportedIdentifier).toBe('NZE161-1048219');
     expect(jdmSession.vehicleInfo?.identifierStatus).toBe('non_standard_identifier');
+    expect(jdmSession.status).toBe('completed');
+    const jdmMode09Exchange = jdmSession.rawExchanges.find(
+      (ex) => ex.mode === '09' && ex.pidOrSubfunction === '02'
+    );
+    expect(jdmMode09Exchange?.quality).toBe('valid');
 
     await saveDiagnosticSession(jdmSession, testDb);
     await updateSessionNotes(session.id, 'Verified thermostat inspection note', testDb);
@@ -123,5 +134,140 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
     await deleteDiagnosticSession(session.id, testDb);
     const afterDelete = await getSessionById(session.id, testDb);
     expect(afterDelete).toBeUndefined();
+  });
+
+  it('attributes freeze-frames strictly to Mode 02 PID 02 trigger DTC and leaves unknown triggers unattached', async () => {
+    const corolla = SIMULATED_JAPANESE_VEHICLES[0];
+    const adapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      scenario: 'misfire_lean_fault',
+      latencyMs: 1,
+    });
+    await adapter.connect();
+
+    // Multiple stored DTCs where Mode 02 PID 02 specifically identifies P0171 (second stored DTC)
+    adapter.setSimulatedDtcs(
+      [
+        { code: 'P0301', status: 'stored' },
+        { code: 'P0171', status: 'stored' },
+      ],
+      'P0171'
+    );
+    const { session: multiDtcScan } = await runFullDiagnosticScan(
+      adapter,
+      corolla,
+      'Multi-DTC Attribution Test'
+    );
+    const p0301 = multiDtcScan.dtcs.find((d) => d.code === 'P0301');
+    const p0171 = multiDtcScan.dtcs.find((d) => d.code === 'P0171');
+    expect(p0301).toBeDefined();
+    expect(p0171).toBeDefined();
+    expect(p0301?.freezeFrame).toBeUndefined();
+    expect(p0171?.freezeFrame).toBeDefined();
+    expect(p0171?.freezeFrame?.triggerDtc).toBe('P0171');
+    expect(multiDtcScan.freezeFrames[0]?.triggerDtc).toBe('P0171');
+
+    // Unknown trigger DTC (7F 02 12) preserves snapshot with triggerDtc: null and does not attach to any DTC
+    adapter.setFreezeFrameTriggerDtc(null);
+    const { session: unknownTriggerScan } = await runFullDiagnosticScan(
+      adapter,
+      corolla,
+      'Unknown Trigger DTC Test'
+    );
+    expect(unknownTriggerScan.freezeFrames.length).toBe(1);
+    expect(unknownTriggerScan.freezeFrames[0].triggerDtc).toBeNull();
+    expect(unknownTriggerScan.dtcs.every((d) => d.freezeFrame === undefined)).toBe(true);
+  });
+
+  it('populates calibrationId strictly from Mode 09 PID 04 and marks unsupported protocols explicitly', async () => {
+    const corolla = SIMULATED_JAPANESE_VEHICLES[0];
+
+    function makeMockAdapter(
+      protocol: string,
+      responder: (req: DiagnosticRequest) => string
+    ): DiagnosticAdapter {
+      const info: AdapterInfo = {
+        id: 'mock-adapter',
+        name: 'Mock Test Adapter',
+        transport: 'simulated',
+        protocol,
+        firmwareVersion: 'MOCK-v1.0',
+        isSimulated: true,
+      };
+      return {
+        getInfo: () => info,
+        getStatus: () => 'connected',
+        connect: async () => {},
+        disconnect: async () => {},
+        onStatusChange: () => () => {},
+        sendRequest: async (req): Promise<DiagnosticResponse> => ({
+          requestHex: req.rawCommand,
+          rawHex: responder(req),
+          receivedAt: '2026-12-01T10:00:00.000Z',
+          durationMs: 2,
+          status: 'ok',
+        }),
+      };
+    }
+
+    // Adapter returns custom CALID ("CUSTOM-CAL-999") distinct from vehicle.capabilities.sampleCalibrationId
+    const customCalHex =
+      '49 04 01 ' +
+      Array.from('CUSTOM-CAL-999')
+        .map((ch) => ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
+        .join(' ');
+
+    const customCalAdapter = makeMockAdapter('ISO 15765-4 CAN (11-bit, 500 kbps)', (req) => {
+      if (req.mode === '09' && req.pid === '02') {
+        return '49 02 01 4E 5A 45 31 36 31 2D 31 30 34 38 32 31 39';
+      }
+      if (req.mode === '09' && req.pid === '00') return '49 00 01 50 00 00 00';
+      if (req.mode === '09' && req.pid === '04') return customCalHex;
+      if (req.mode === '01' && req.pid === '00') return '41 00 80 00 00 00';
+      if (req.mode === '01' && req.pid === '01') return '41 01 00 07 E5 00';
+      if (req.mode === '01') return '7F 01 12';
+      if (req.mode === '03') return '43 00 00 00';
+      if (req.mode === '07') return '47 00 00 00';
+      if (req.mode === '0A') return '4A 00 00 00';
+      return 'NO DATA';
+    });
+
+    const { session: customCalSession } = await runFullDiagnosticScan(
+      customCalAdapter,
+      corolla,
+      'Custom CALID Verification'
+    );
+    expect(customCalSession.vehicleInfo?.calibrationId).toBe('CUSTOM-CAL-999');
+    expect(customCalSession.vehicleInfo?.calibrationId).not.toBe(
+      corolla.capabilities.sampleCalibrationId
+    );
+    expect(customCalSession.vehicleInfo?.calibrationIdStatus).toBe('valid');
+
+    // Unsupported protocol + Mode 09 PID 04 unsupported
+    const unsupportedAdapter = makeMockAdapter('JOBD-Proprietary', (req) => {
+      if (req.mode === '09' && req.pid === '02') return '7F 09 12';
+      if (req.mode === '09' && req.pid === '00') return '49 00 01 40 00 00 00'; // only PID 02 supported
+      if (req.mode === '01' && req.pid === '00') return '41 00 80 00 00 00';
+      if (req.mode === '01' && req.pid === '01') return '41 01 00 07 E5 00';
+      if (req.mode === '01') return '7F 01 12';
+      if (req.mode === '03') return '43 01 03 01';
+      if (req.mode === '07') return '47 00';
+      if (req.mode === '0A') return '4A 00';
+      return 'NO DATA';
+    });
+
+    const { session: unsupportedSession } = await runFullDiagnosticScan(
+      unsupportedAdapter,
+      corolla,
+      'Unsupported Protocol Verification'
+    );
+    expect(unsupportedSession.vehicleInfo?.calibrationId).toBeNull();
+    expect(unsupportedSession.vehicleInfo?.calibrationIdStatus).toBe('unsupported');
+    expect(unsupportedSession.dtcs).toEqual([]);
+    const dtcExchanges = unsupportedSession.rawExchanges.filter(
+      (ex) => ex.mode === '03' || ex.mode === '07' || ex.mode === '0A'
+    );
+    expect(dtcExchanges.length).toBe(3);
+    expect(dtcExchanges.every((ex) => ex.quality === 'unsupported')).toBe(true);
   });
 });

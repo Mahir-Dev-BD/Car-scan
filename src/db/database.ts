@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import {
+  decodeMode09CalibrationIdResponse,
   decodeMode09VinResponse,
   decodePidResponse,
   DiagnosticSessionSchema,
@@ -138,8 +139,8 @@ function createSeededSessions(): DiagnosticSession[] {
 
   // Decode actual raw hex frames so even seeded history uses diagnostic-core decoders
   const corollaDtcs = [
-    ...parseDtcResponse('03', '43 01 03 01', '7E8 (ECM-1NZFE-SIM)').dtcs,
-    ...parseDtcResponse('07', '47 01 01 71', '7E8 (ECM-1NZFE-SIM)').dtcs,
+    ...parseDtcResponse('03', '43 01 03 01', '7E8 (ECM-1NZFE-SIM)', 'iso15765_count').dtcs,
+    ...parseDtcResponse('07', '47 01 01 71', '7E8 (ECM-1NZFE-SIM)', 'iso15765_count').dtcs,
   ];
   const corollaFreeze = parseFreezeFrameEntries(
     [
@@ -161,6 +162,9 @@ function createSeededSessions(): DiagnosticSession[] {
   // Simulated Mode 09 response containing JDM frame number NZE161-1048219 (non-standard VIN)
   const corollaMode09Raw = '49 02 01 4E 5A 45 31 36 31 2D 31 30 34 38 32 31 39';
   const corollaMode09 = decodeMode09VinResponse(corollaMode09Raw);
+  // Simulated Mode 09 PID 04 response containing 89663-12J40-SIM
+  const corollaCalIdRaw = '49 04 01 38 39 36 36 33 2D 31 32 4A 34 30 2D 53 49 4D';
+  const corollaCalId = decodeMode09CalibrationIdResponse(corollaCalIdRaw);
 
   const corollaSession: DiagnosticSession = {
     id: 'sim-session-seed-001',
@@ -197,10 +201,27 @@ function createSeededSessions(): DiagnosticSession[] {
       standardVin: corollaMode09.standardVin,
       ecuReportedIdentifier: corollaMode09.ecuReportedIdentifier,
       identifierStatus: corollaMode09.identifierStatus,
-      identifierValidationError: corollaMode09.errorReason,
-      calibrationId: corolla.capabilities.sampleCalibrationId,
+      identifierValidationError: corollaMode09.classificationNote ?? corollaMode09.errorReason,
+      calibrationId: corollaCalId.calibrationId,
+      calibrationIdStatus: corollaCalId.calibrationIdStatus,
       ecuName: corolla.capabilities.ecuName,
-      rawResponses: [corollaMode09Raw],
+      rawResponses: [corollaMode09Raw, corollaCalIdRaw],
+      rawResponseDetails: [
+        {
+          pid: '02',
+          requestHex: '09 02',
+          responseHex: corollaMode09Raw,
+          quality: corollaMode09.quality,
+          source: 'ecu_response',
+        },
+        {
+          pid: '04',
+          requestHex: '09 04',
+          responseHex: corollaCalIdRaw,
+          quality: corollaCalId.quality,
+          source: 'ecu_response',
+        },
+      ],
     },
     pidReadings: [
       decodePidResponse('01', '41 01 81 07 E5 00', { timestamp: t1 }),
@@ -230,7 +251,17 @@ function createSeededSessions(): DiagnosticSession[] {
         responseHex: corollaMode09Raw,
         quality: corollaMode09.quality,
         durationMs: 30,
-        note: corollaMode09.errorReason,
+        note: corollaMode09.classificationNote ?? corollaMode09.errorReason,
+      },
+      {
+        id: 'ex-seed-0b',
+        timestamp: t1,
+        mode: '09',
+        pidOrSubfunction: '04',
+        requestHex: '09 04',
+        responseHex: corollaCalIdRaw,
+        quality: corollaCalId.quality,
+        durationMs: 28,
       },
       {
         id: 'ex-seed-1',
@@ -268,7 +299,12 @@ function createSeededSessions(): DiagnosticSession[] {
       'Simulated baseline example session demonstrating P0301 freeze-frame, JDM frame number preservation, and unsupported PID handling.',
   };
 
-  const swiftDtcs = parseDtcResponse('03', '43 01 01 28', '7E8 (ECM-K12C-SIM)').dtcs;
+  const swiftDtcs = parseDtcResponse(
+    '03',
+    '43 01 01 28',
+    '7E8 (ECM-K12C-SIM)',
+    'iso15765_count'
+  ).dtcs;
   const swiftFreeze = parseFreezeFrameEntries(
     [
       { pid: '0C', rawHex: '42 0C 00 1C E8' },
@@ -325,8 +361,19 @@ function createSeededSessions(): DiagnosticSession[] {
       identifierStatus: swiftMode09.identifierStatus,
       identifierValidationError: swiftMode09.errorReason,
       calibrationId: null,
+      calibrationIdStatus: 'unavailable',
+      calibrationIdNote: 'Calibration ID unavailable (Mode 09 service unsupported on simulated JDM ZC83S fixture)',
       ecuName: swift.capabilities.ecuName,
       rawResponses: ['7F 09 11'],
+      rawResponseDetails: [
+        {
+          pid: '02',
+          requestHex: '09 02',
+          responseHex: '7F 09 11',
+          quality: swiftMode09.quality,
+          source: 'ecu_response',
+        },
+      ],
     },
     pidReadings: [
       decodePidResponse('01', '41 01 81 07 E5 01', { timestamp: t2 }),

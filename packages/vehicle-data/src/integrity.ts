@@ -668,14 +668,20 @@ export function validateCatalogIntegrity(
       }
     }
 
+    const hasInspectableSupport = (ev: CompatibilityEvidenceRecord): boolean =>
+      ev.evidenceScope === 'vehicle_specific' &&
+      ev.dateChecked !== null &&
+      (ev.sourceUrl !== null ||
+        Boolean(ev.testRecordRef && ev.testRecordRef.trim().length > 0)) &&
+      (ev.sourceType !== 'field_observation' ||
+        ev.evidenceScope === 'vehicle_specific');
+
     const hasVerifiedVehicleEvidence = linkedEvidence.some(
-      (ev) =>
-        ev.evidenceScope === 'vehicle_specific' &&
-        ev.verificationStatus === 'verified'
+      (ev) => hasInspectableSupport(ev) && ev.verificationStatus === 'verified'
     );
     const hasPartiallyOrVerifiedVehicleEvidence = linkedEvidence.some(
       (ev) =>
-        ev.evidenceScope === 'vehicle_specific' &&
+        hasInspectableSupport(ev) &&
         (ev.verificationStatus === 'partially_verified' ||
           ev.verificationStatus === 'verified')
     );
