@@ -101,7 +101,9 @@ export const SessionDetailsPage: React.FC = () => {
       <section className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span className="font-semibold text-blue-700 dark:text-blue-400">
-            Saved Simulated Session (Offline Accessible)
+            {session.isSimulated
+              ? 'Saved Simulated Session (Offline Accessible)'
+              : 'Saved Physical Diagnostic Session (Offline Accessible)'}
           </span>
           <span aria-hidden="true">·</span>
           <span className="font-mono">{session.id}</span>

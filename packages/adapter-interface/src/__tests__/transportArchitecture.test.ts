@@ -3,7 +3,9 @@ import {
   AdapterError,
   AdapterLifecycleMachine,
   createUnknownProtocolIdentification,
-  identifyProtocolFromProbe,
+  identifyPhysicalProtocol,
+  identifySimulatedProtocol,
+  isPhysicalProtocolVerified,
   isValidLifecycleTransition,
   mapProtocolLabelToId,
   PROTOCOL_DISPLAY_LABELS,
@@ -150,12 +152,13 @@ class MockDiagnosticTransport implements DiagnosticTransport {
     if (this.protocolResult) {
       return this.protocolResult;
     }
-    return identifyProtocolFromProbe({
-      candidateProtocol: 'iso_15765_4_can_11bit_500kbps',
-      rawProbeRequest: '01 00',
-      rawProbeResponse: '41 00 BE 1F A8 13',
+    return identifyPhysicalProtocol({
+      negotiatedProtocol: 'iso_15765_4_can_11bit_500kbps',
+      evidenceSource: 'transport_negotiation',
       transportSuccess: true,
       adapterReportedCapabilities: this.getCapabilities().supportedProtocols,
+      rawProbeRequest: 'ATDPN',
+      rawProbeResponse: 'A6',
     });
   }
 
@@ -443,8 +446,8 @@ describe('Milestone 3A: Transport & Adapter Architecture', () => {
     });
   });
 
-  describe('Protocol identification and no-silent-fallback guarantees', () => {
-    it('represents all 6 supported protocols, unknown, unsupported, and rejects silent CAN fallback', () => {
+  describe('Protocol identification provenance and no-silent-fallback guarantees', () => {
+    it('separates simulated vs physical negotiation, rejects Mode 01 PID 00 / capability-only claims, and preserves unknown/unsupported/failed states', () => {
       const supportedIds: ProtocolId[] = [
         'iso_15765_4_can_11bit_500kbps',
         'iso_15765_4_can_29bit_500kbps',
@@ -455,77 +458,121 @@ describe('Milestone 3A: Transport & Adapter Architecture', () => {
       ];
 
       for (const id of supportedIds) {
-        const res = identifyProtocolFromProbe({
-          candidateProtocol: PROTOCOL_DISPLAY_LABELS[id],
+        const physicalTransport = identifyPhysicalProtocol({
+          negotiatedProtocol: PROTOCOL_DISPLAY_LABELS[id],
+          evidenceSource: 'transport_negotiation',
+          transportSuccess: true,
+          adapterReportedCapabilities: supportedIds,
+        });
+        expect(physicalTransport.protocolId).toBe(id);
+        expect(physicalTransport.status).toBe('identified');
+        expect(physicalTransport.source).toBe('transport_negotiation');
+        expect(isPhysicalProtocolVerified(physicalTransport)).toBe(true);
+
+        const physicalMeta = identifyPhysicalProtocol({
+          negotiatedProtocol: PROTOCOL_DISPLAY_LABELS[id],
+          evidenceSource: 'adapter_negotiated_metadata',
+          transportSuccess: true,
+          adapterReportedCapabilities: supportedIds,
+        });
+        expect(physicalMeta.status).toBe('identified');
+        expect(physicalMeta.source).toBe('adapter_negotiated_metadata');
+        expect(isPhysicalProtocolVerified(physicalMeta)).toBe(true);
+
+        const simulated = identifySimulatedProtocol({
+          simulatedProtocol: id,
           rawProbeRequest: '01 00',
           rawProbeResponse: '41 00 BE 1F A8 13',
           transportSuccess: true,
           adapterReportedCapabilities: supportedIds,
         });
-        expect(res.protocolId).toBe(id);
-        expect(res.status).toBe('identified');
-        expect(res.source).toBe('ecu_exchange');
+        expect(simulated.protocolId).toBe(id);
+        expect(simulated.status).toBe('identified');
+        expect(simulated.source).toBe('simulated');
+        expect(isPhysicalProtocolVerified(simulated)).toBe(false);
       }
+
+      // Reject false physical verification when only Mode 01 PID 00 or static adapter capabilities exist
+      const pid00Only = identifyPhysicalProtocol({
+        negotiatedProtocol: 'iso_15765_4_can_11bit_500kbps',
+        evidenceSource: 'ecu_pid00_only',
+        rawProbeRequest: '01 00',
+        rawProbeResponse: '41 00 BE 1F A8 13',
+        transportSuccess: true,
+        adapterReportedCapabilities: supportedIds,
+      });
+      expect(pid00Only.protocolId).toBe('unknown');
+      expect(pid00Only.status).toBe('unknown');
+      expect(pid00Only.source).toBe('unverified');
+      expect(isPhysicalProtocolVerified(pid00Only)).toBe(false);
+
+      const capOnly = identifyPhysicalProtocol({
+        negotiatedProtocol: 'iso_15765_4_can_11bit_500kbps',
+        evidenceSource: 'adapter_capability',
+        transportSuccess: true,
+        adapterReportedCapabilities: supportedIds,
+      });
+      expect(capOnly.protocolId).toBe('unknown');
+      expect(capOnly.status).toBe('unknown');
+      expect(capOnly.source).toBe('adapter_capability');
+      expect(isPhysicalProtocolVerified(capOnly)).toBe(false);
 
       // Unknown protocol remains unknown with no CAN fallback
       expect(mapProtocolLabelToId('')).toBe('unknown');
       expect(mapProtocolLabelToId('Unknown')).toBe('unknown');
       expect(mapProtocolLabelToId('ISO 15765-4 CAN')).toBe('unsupported'); // baud/bit width unspecified
 
-      const unknownProbe = identifyProtocolFromProbe({
-        candidateProtocol: 'Unknown',
-        rawProbeRequest: '01 00',
-        rawProbeResponse: '41 00 BE 1F A8 13',
+      const unknownPhysical = identifyPhysicalProtocol({
+        negotiatedProtocol: 'Unknown',
+        evidenceSource: 'transport_negotiation',
         transportSuccess: true,
         adapterReportedCapabilities: supportedIds,
       });
-      expect(unknownProbe.protocolId).toBe('unknown');
-      expect(unknownProbe.status).toBe('unknown');
-      expect(unknownProbe.dtcFormat).toBe('unknown');
-      expect(unknownProbe.adapterReportedCapabilities).toEqual(supportedIds);
+      expect(unknownPhysical.protocolId).toBe('unknown');
+      expect(unknownPhysical.status).toBe('unknown');
+      expect(unknownPhysical.dtcFormat).toBe('unknown');
+      expect(unknownPhysical.adapterReportedCapabilities).toEqual(supportedIds);
 
       // Unsupported protocol remains unsupported
-      const unsupportedProbe = identifyProtocolFromProbe({
-        candidateProtocol: 'JOBD-Proprietary-Legacy',
-        rawProbeRequest: '01 00',
-        rawProbeResponse: '41 00 BE 1F A8 13',
+      const unsupportedPhysical = identifyPhysicalProtocol({
+        negotiatedProtocol: 'JOBD-Proprietary-Legacy',
+        evidenceSource: 'adapter_negotiated_metadata',
         transportSuccess: true,
         adapterReportedCapabilities: supportedIds,
       });
-      expect(unsupportedProbe.protocolId).toBe('unsupported');
-      expect(unsupportedProbe.status).toBe('unsupported');
-      expect(unsupportedProbe.dtcFormat).toBe('unsupported');
+      expect(unsupportedPhysical.protocolId).toBe('unsupported');
+      expect(unsupportedPhysical.status).toBe('unsupported');
+      expect(unsupportedPhysical.dtcFormat).toBe('unsupported');
 
-      // Failed probe (NO DATA, 7F, malformed, or transport fail) NEVER falls back to CAN
-      const noDataProbe = identifyProtocolFromProbe({
-        candidateProtocol: 'iso_15765_4_can_11bit_500kbps',
+      // Failed simulated/physical probes NEVER fall back to CAN
+      const noDataSim = identifySimulatedProtocol({
+        simulatedProtocol: 'iso_15765_4_can_11bit_500kbps',
         rawProbeRequest: '01 00',
         rawProbeResponse: 'NO DATA',
         transportSuccess: true,
         adapterReportedCapabilities: supportedIds,
       });
-      expect(noDataProbe.protocolId).toBe('unknown');
-      expect(noDataProbe.status).toBe('unknown');
+      expect(noDataSim.protocolId).toBe('unknown');
+      expect(noDataSim.status).toBe('unknown');
 
-      const negativeProbe = identifyProtocolFromProbe({
-        candidateProtocol: 'iso_15765_4_can_11bit_500kbps',
+      const negativeSim = identifySimulatedProtocol({
+        simulatedProtocol: 'iso_15765_4_can_11bit_500kbps',
         rawProbeRequest: '01 00',
         rawProbeResponse: '7F 01 11',
         transportSuccess: true,
         adapterReportedCapabilities: supportedIds,
       });
-      expect(negativeProbe.protocolId).toBe('unknown');
-      expect(negativeProbe.status).toBe('failed');
+      expect(negativeSim.protocolId).toBe('unknown');
+      expect(negativeSim.status).toBe('failed');
 
-      const transportFailProbe = identifyProtocolFromProbe({
-        candidateProtocol: 'iso_15765_4_can_11bit_500kbps',
-        rawProbeRequest: '01 00',
-        rawProbeResponse: '',
+      const transportFailPhysical = identifyPhysicalProtocol({
+        negotiatedProtocol: 'iso_15765_4_can_11bit_500kbps',
+        evidenceSource: 'transport_negotiation',
         transportSuccess: false,
         adapterReportedCapabilities: supportedIds,
       });
-      expect(transportFailProbe.protocolId).toBe('unknown');
-      expect(transportFailProbe.status).toBe('failed');
+      expect(transportFailPhysical.protocolId).toBe('unknown');
+      expect(transportFailPhysical.status).toBe('failed');
 
       const unverified = createUnknownProtocolIdentification(supportedIds);
       expect(unverified.status).toBe('unknown');
@@ -608,6 +655,209 @@ describe('Milestone 3A: Transport & Adapter Architecture', () => {
           execute: async () => 'should-not-run',
         })
       ).rejects.toMatchObject({ code: 'DISCONNECTED_DURING_REQUEST' });
+    });
+
+    it('normalizes concurrency capabilities to serialized (1 in-flight) even if raw transport claims parallel support', async () => {
+      const transport = new MockDiagnosticTransport();
+      transport.getCapabilities = () => ({
+        transportType: 'web_serial',
+        adapterKind: 'physical',
+        requiresSerializedQueue: false,
+        supportsCancellation: true,
+        supportsTimeout: true,
+        supportedProtocols: ['iso_15765_4_can_11bit_500kbps'],
+        maxConcurrentRequests: 4,
+        browserApiRequirement: 'web_serial',
+      });
+      transport.requestDelayMs = 15;
+
+      const adapter = new TransportBackedAdapter({ transport });
+      const effectiveCaps = adapter.getTransportCapabilities();
+      expect(effectiveCaps.requiresSerializedQueue).toBe(true);
+      expect(effectiveCaps.maxConcurrentRequests).toBe(1);
+
+      await adapter.connect();
+      const [a, b, c] = await Promise.all([
+        adapter.sendRequest({ mode: '01', pid: '0C', rawCommand: '01 0C' }),
+        adapter.sendRequest({ mode: '01', pid: '0D', rawCommand: '01 0D' }),
+        adapter.sendRequest({ mode: '01', pid: '05', rawCommand: '01 05' }),
+      ]);
+      expect(a.status).toBe('ok');
+      expect(b.status).toBe('ok');
+      expect(c.status).toBe('ok');
+      expect(transport.maxObservedInFlight).toBe(1);
+    });
+
+    it('handles non-cooperative transports that ignore AbortSignal without overlapping wire requests and recovers after disconnect/reconnect', async () => {
+      let wireActive = 0;
+      let maxWireActive = 0;
+      let wireCalls = 0;
+      let resolveHungRequest: ((res: TransportResponse) => void) | null = null;
+      let hangNextSend = true;
+
+      const nonCoopTransport = new MockDiagnosticTransport();
+      nonCoopTransport.send = async (req: TransportRequest): Promise<TransportResponse> => {
+        wireCalls += 1;
+        wireActive += 1;
+        maxWireActive = Math.max(maxWireActive, wireActive);
+        nonCoopTransport.executedRequestIds.push(req.requestId);
+
+        if (hangNextSend) {
+          // Deliberately ignore req.signal and hold promise open until manually resolved (or never)
+          return new Promise<TransportResponse>((resolve) => {
+            resolveHungRequest = (res) => {
+              wireActive -= 1;
+              resolve(res);
+            };
+          });
+        }
+
+        await delay(10, req.signal);
+        wireActive -= 1;
+        return {
+          requestId: req.requestId,
+          rawRequest: req.rawCommand,
+          rawResponse: '41 0C 1A F8',
+          timestamp: new Date().toISOString(),
+          durationMs: 10,
+          transportSuccess: true,
+          ecuClassification: 'positive',
+          metadata: nonCoopTransport.getMetadata(),
+        };
+      };
+
+      const adapter = new TransportBackedAdapter({
+        transport: nonCoopTransport,
+        abortConfirmationGraceMs: 40,
+      });
+      const events: AdapterEvent[] = [];
+      adapter.onAdapterEvent((e) => events.push(e));
+
+      await adapter.connect();
+
+      // 1. In-flight request ignores AbortSignal -> caller settles immediately on cancel
+      const ac1 = new AbortController();
+      const hungPromise = adapter.sendRequest({
+        mode: '01',
+        pid: '0C',
+        rawCommand: '01 0C',
+        timeoutMs: 500,
+        signal: ac1.signal,
+      });
+      await delay(5);
+      const hungAssertion = expect(hungPromise).rejects.toMatchObject({ code: 'CANCELLED' });
+      ac1.abort();
+      await hungAssertion;
+      expect(adapter.hasUnconfirmedWireOperation()).toBe(true);
+
+      // 2. Submitting another request in the SAME connection must NOT overlap on the wire
+      const blockedPromise = adapter.sendRequest({
+        mode: '01',
+        pid: '0D',
+        rawCommand: '01 0D',
+        timeoutMs: 500,
+      });
+      await delay(10);
+      expect(wireCalls).toBe(1);
+      expect(maxWireActive).toBe(1);
+
+      // 3. Once grace period expires with no wire stop confirmation, queued caller rejects cleanly and adapter enters error
+      await expect(blockedPromise).rejects.toMatchObject({ code: 'TRANSPORT_ERROR' });
+      expect(wireCalls).toBe(1); // Still never dispatched overlapping second request
+      expect(adapter.getLifecycleState()).toBe('error');
+      expect(events.some((e) => e.type === 'transport_error')).toBe(true);
+
+      // 4. Disconnecting and starting a fresh connection must NOT be blocked by the orphaned old request
+      await adapter.disconnect('Recovering from hung transport');
+      expect(adapter.getLifecycleState()).toBe('disconnected');
+
+      hangNextSend = false;
+      await adapter.connect();
+      expect(adapter.getLifecycleState()).toBe('ready');
+
+      const freshResult = await adapter.sendRequest({
+        mode: '01',
+        pid: '0C',
+        rawCommand: '01 0C',
+      });
+      expect(freshResult.status).toBe('ok');
+      expect(freshResult.rawHex).toBe('41 0C 1A F8');
+
+      // 5. Late resolution of the orphaned epoch-1 operation must be ignored and never emit request_completed or corrupt epoch 2
+      const completedCountBefore = events.filter((e) => e.type === 'request_completed').length;
+      const oldResolver = resolveHungRequest as ((res: TransportResponse) => void) | null;
+      oldResolver?.({
+        requestId: 'req-1-1',
+        rawRequest: '01 0C',
+        rawResponse: '41 0C FF FF',
+        timestamp: new Date().toISOString(),
+        durationMs: 200,
+        transportSuccess: true,
+        ecuClassification: 'positive',
+        metadata: nonCoopTransport.getMetadata(),
+      });
+      await delay(15);
+      const completedCountAfter = events.filter((e) => e.type === 'request_completed').length;
+      expect(completedCountAfter).toBe(completedCountBefore);
+
+      // New connection continues operating normally
+      const followUp = await adapter.sendRequest({
+        mode: '01',
+        pid: '05',
+        rawCommand: '01 05',
+      });
+      expect(followUp.status).toBe('ok');
+
+      // 6. Slow-to-cancel transport that settles within grace period unblocks sequential execution cleanly without overlap
+      await adapter.disconnect();
+      let slowInFlight = 0;
+      let slowMaxInFlight = 0;
+      nonCoopTransport.send = async (req: TransportRequest): Promise<TransportResponse> => {
+        slowInFlight += 1;
+        slowMaxInFlight = Math.max(slowMaxInFlight, slowInFlight);
+        try {
+          // Ignores AbortSignal for 15ms, then settles cleanly
+          await delay(15);
+          return {
+            requestId: req.requestId,
+            rawRequest: req.rawCommand,
+            rawResponse: '41 05 7A',
+            timestamp: new Date().toISOString(),
+            durationMs: 15,
+            transportSuccess: true,
+            ecuClassification: 'positive',
+            metadata: nonCoopTransport.getMetadata(),
+          };
+        } finally {
+          slowInFlight -= 1;
+        }
+      };
+
+      const slowAdapter = new TransportBackedAdapter({
+        transport: nonCoopTransport,
+        abortConfirmationGraceMs: 100,
+      });
+      await slowAdapter.connect();
+
+      const slowAc = new AbortController();
+      const firstSlow = slowAdapter.sendRequest({
+        mode: '01',
+        pid: '0C',
+        rawCommand: '01 0C',
+        signal: slowAc.signal,
+      });
+      const secondAfterSlow = slowAdapter.sendRequest({
+        mode: '01',
+        pid: '05',
+        rawCommand: '01 05',
+      });
+      const firstSlowAssertion = expect(firstSlow).rejects.toMatchObject({ code: 'CANCELLED' });
+      slowAc.abort();
+      await firstSlowAssertion;
+      const secondRes = await secondAfterSlow;
+      expect(secondRes.status).toBe('ok');
+      expect(slowMaxInFlight).toBe(1);
+      expect(slowAdapter.getLifecycleState()).toBe('ready');
     });
   });
 

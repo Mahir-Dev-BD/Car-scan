@@ -31,6 +31,10 @@ export class SimulatedObdAdapter extends TransportBackedAdapter {
     return this.simulatedTransport.getVehicleProfile();
   }
 
+  public setSimulatedProtocol(protocol?: string): void {
+    this.simulatedTransport.setSimulatedProtocol(protocol);
+  }
+
   public setScenario(scenario: SimulationScenarioId): void {
     this.simulatedTransport.setScenario(scenario);
   }

@@ -1,7 +1,7 @@
 import {
   AdapterError,
   createUnknownProtocolIdentification,
-  identifyProtocolFromProbe,
+  identifySimulatedProtocol,
   mapProtocolLabelToId,
   type AdapterConnectOptions,
   type AdapterEvent,
@@ -115,6 +115,7 @@ export class SimulatedTransport implements DiagnosticTransport {
   private vehicleProfile: VehicleProfile;
   private scenario: SimulationScenarioId;
   private latencyMs: number;
+  private simulatedProtocolOverride?: string;
   private faultInjection: FaultInjectionConfig;
   private status: TransportConnectionStatus = 'disconnected';
   private connectionEpoch = 0;
@@ -129,6 +130,7 @@ export class SimulatedTransport implements DiagnosticTransport {
     this.vehicleProfile = options.vehicleProfile;
     this.scenario = options.scenario ?? 'nominal_idle';
     this.latencyMs = options.latencyMs ?? 35;
+    this.simulatedProtocolOverride = options.simulatedProtocol;
     this.freezeFrameTriggerDtc = options.freezeFrameTriggerDtc;
     this.faultInjection = {
       injectTimeout: false,
@@ -207,6 +209,10 @@ export class SimulatedTransport implements DiagnosticTransport {
 
   public getVehicleProfile(): VehicleProfile {
     return this.vehicleProfile;
+  }
+
+  public setSimulatedProtocol(protocol?: string): void {
+    this.simulatedProtocolOverride = protocol;
   }
 
   public setScenario(scenario: SimulationScenarioId): void {
@@ -356,12 +362,17 @@ export class SimulatedTransport implements DiagnosticTransport {
       signal: options?.signal,
     });
 
-    const candidateRaw =
-      this.vehicleProfile.capabilities.supportedProtocols[0] ?? 'Unknown';
-    const candidateId = mapProtocolLabelToId(candidateRaw);
+    // Simulator explicitly models a simulated link-layer protocol (never claimed as physical ECU verification).
+    // A Mode 01 PID 00 frame checks simulated responder reachability, not physical bus framing.
+    const configuredProtocol =
+      this.simulatedProtocolOverride ??
+      this.vehicleProfile.capabilities.supportedProtocols[0] ??
+      'Unknown';
+    const mappedCandidate = mapProtocolLabelToId(configuredProtocol);
 
-    return identifyProtocolFromProbe({
-      candidateProtocol: candidateId === 'unsupported' ? candidateRaw : candidateId,
+    return identifySimulatedProtocol({
+      simulatedProtocol:
+        mappedCandidate === 'unsupported' ? configuredProtocol : mappedCandidate,
       rawProbeRequest: probeResponse.rawRequest,
       rawProbeResponse: probeResponse.rawResponse,
       transportSuccess: probeResponse.transportSuccess,

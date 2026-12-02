@@ -402,6 +402,8 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
       'Unknown Protocol Runner Verification'
     );
     expect(unknownProtoSession.adapterInfo.adapterKind).toBe('simulated');
+    expect(unknownProtoSession.adapterInfo.isSimulated).toBe(true);
+    expect(unknownProtoSession.isSimulated).toBe(true);
     expect(unknownProtoSession.adapterInfo.protocol).toBe('Unknown');
     expect(unknownProtoSession.adapterInfo.protocolIdentificationStatus).toBe('unknown');
     expect(unknownProtoSession.dtcs).toEqual([]);
@@ -409,5 +411,106 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
       (ex) => ex.mode === '03' || ex.mode === '07' || ex.mode === '0A'
     );
     expect(unknownDtcExchanges.every((ex) => ex.quality === 'unsupported')).toBe(true);
+  });
+
+  it('derives session.isSimulated from adapter metadata without confusing simulated vehicle fixtures with physical connections', async () => {
+    const corollaFixture = SIMULATED_JAPANESE_VEHICLES[0]; // isSimulatedExample: true
+    const userLocalCorolla = resolveVehicleProfile('toyota-corolla-nze161-bd', {
+      id: 'user-local-nze161-phys-test',
+      modelYear: 2016,
+      japaneseFrameNumber: 'NZE161-7099999',
+      chassisCode: 'NZE161',
+      ecuReportedIdentifier: null,
+      recordOrigin: 'user_local',
+      compatibilityStatus: 'unverified',
+      disclaimer: 'User-entered local vehicle.',
+    });
+    if (!userLocalCorolla) throw new Error('Expected user local Corolla profile');
+    userLocalCorolla.identity.isSimulatedExample = false;
+
+    const makePhysicalMockAdapter = (isSimulatedFlag: boolean): DiagnosticAdapter => {
+      const info: AdapterInfo = {
+        id: 'phys-usb-01',
+        name: 'Mock Physical USB Adapter',
+        adapterKind: 'physical',
+        transport: 'web_serial',
+        protocol: 'ISO 15765-4 CAN (11-bit, 500 kbps)',
+        firmwareVersion: 'FW-1.0',
+        isSimulated: isSimulatedFlag,
+      };
+      return {
+        getInfo: () => info,
+        getStatus: () => 'connected',
+        getLifecycleState: () => 'ready',
+        connect: async () => {},
+        disconnect: async () => {},
+        onStatusChange: () => () => {},
+        sendRequest: async (req): Promise<DiagnosticResponse> => ({
+          requestHex: req.rawCommand,
+          rawHex:
+            req.mode === '09' && req.pid === '00'
+              ? '7F 09 11'
+              : req.mode === '01' && req.pid === '00'
+              ? '41 00 80 00 00 00'
+              : req.mode === '01' && req.pid === '01'
+              ? '41 01 00 07 E5 00'
+              : req.mode === '01'
+              ? '7F 01 12'
+              : req.mode === '03'
+              ? '43 00 00 00'
+              : req.mode === '07'
+              ? '47 00 00 00'
+              : req.mode === '0A'
+              ? '4A 00 00 00'
+              : 'NO DATA',
+          receivedAt: '2026-12-01T10:00:00.000Z',
+          durationMs: 2,
+          status: 'ok',
+        }),
+      };
+    };
+
+    // Physical adapter scanning a simulated vehicle fixture must STILL mark session as physical (isSimulated: false)
+    // while preserving vehicleSnapshot.isSimulatedExample: true
+    const physicalAdapter = makePhysicalMockAdapter(false);
+    const { session: physicalWithFixture } = await runFullDiagnosticScan(
+      physicalAdapter,
+      corollaFixture,
+      'Physical Adapter + Fixture Profile'
+    );
+    expect(physicalWithFixture.isSimulated).toBe(false);
+    expect(physicalWithFixture.adapterInfo.adapterKind).toBe('physical');
+    expect(physicalWithFixture.adapterInfo.isSimulated).toBe(false);
+    expect(physicalWithFixture.vehicleSnapshot.isSimulatedExample).toBe(true);
+    expect(physicalWithFixture.id.startsWith('diag-session-')).toBe(true);
+
+    // Physical adapter scanning a user-local vehicle persists with both flags false
+    const testDb = new KurumaDiagDatabase(`KurumaDiagPhysicalTest-${Date.now()}`);
+    const { session: physicalWithUserVehicle } = await runFullDiagnosticScan(
+      physicalAdapter,
+      userLocalCorolla,
+      'Physical Adapter + Local Vehicle'
+    );
+    expect(physicalWithUserVehicle.isSimulated).toBe(false);
+    expect(physicalWithUserVehicle.vehicleSnapshot.isSimulatedExample).toBe(false);
+    await saveDiagnosticSession(physicalWithUserVehicle, testDb);
+    const reloaded = await getSessionById(physicalWithUserVehicle.id, testDb);
+    expect(reloaded?.isSimulated).toBe(false);
+    expect(reloaded?.adapterInfo.adapterKind).toBe('physical');
+
+    // Inconsistent adapter metadata (adapterKind: 'physical', isSimulated: true) must be rejected
+    const inconsistentAdapter = makePhysicalMockAdapter(true);
+    await expect(
+      runFullDiagnosticScan(inconsistentAdapter, corollaFixture, 'Inconsistent Metadata')
+    ).rejects.toThrow(/Inconsistent adapter metadata/i);
+  });
+
+  it('excludes generated VitePWA dev-dist artifacts from version control', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const repoRoot = path.resolve(process.cwd());
+    const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
+    expect(gitignore.split(/\r?\n/)).toContain('dev-dist/');
+    expect(fs.existsSync(path.join(repoRoot, 'dev-dist'))).toBe(false);
   });
 });

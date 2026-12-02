@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { AdapterError } from '@kurumadiag/adapter-interface';
+import {
+  AdapterError,
+  isPhysicalProtocolVerified,
+} from '@kurumadiag/adapter-interface';
 import {
   decodeMode02TriggerDtc,
   decodeMode09CalibrationIdResponse,
@@ -259,10 +262,35 @@ describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
     await adapter.connect();
     expect(adapter.getLifecycleState()).toBe('ready');
     expect(lifecycleHistory).toEqual(['connecting', 'connected', 'initializing', 'ready']);
-    expect(adapter.getProtocolIdentification().status).toBe('identified');
-    expect(adapter.getProtocolIdentification().protocolId).toBe(
+    const simProto = adapter.getProtocolIdentification();
+    expect(simProto.status).toBe('identified');
+    expect(simProto.source).toBe('simulated');
+    expect(isPhysicalProtocolVerified(simProto)).toBe(false);
+    expect(simProto.protocolId).toBe(
       'iso_15765_4_can_11bit_500kbps'
     );
+
+    // Explicit simulatedProtocol override simulates ISO 9141-2 with 'simulated' provenance
+    await adapter.disconnect();
+    adapter.setSimulatedProtocol('ISO 9141-2');
+    await adapter.connect();
+    const klineProto = adapter.getProtocolIdentification();
+    expect(klineProto.status).toBe('identified');
+    expect(klineProto.source).toBe('simulated');
+    expect(klineProto.protocolId).toBe('iso_9141_2');
+    expect(isPhysicalProtocolVerified(klineProto)).toBe(false);
+
+    // Profile with no configured protocols and no override preserves unknown (never assumes CAN)
+    await adapter.disconnect();
+    adapter.setSimulatedProtocol(undefined);
+    const noProtoProfile = structuredClone(corolla);
+    noProtoProfile.capabilities.supportedProtocols = [];
+    adapter.setVehicleProfile(noProtoProfile);
+    await adapter.connect();
+    expect(adapter.getProtocolIdentification().status).toBe('unknown');
+    expect(adapter.getProtocolIdentification().source).toBe('unverified');
+    expect(adapter.getProtocolIdentification().protocolId).toBe('unknown');
+    adapter.setVehicleProfile(corolla);
 
     // Unknown protocol fault injection never falls back to CAN
     await adapter.disconnect();
@@ -270,6 +298,7 @@ describe('SimulatedObdAdapter lifecycle and raw hex decoding', () => {
     await adapter.connect();
     expect(adapter.getLifecycleState()).toBe('ready');
     expect(adapter.getProtocolIdentification().status).toBe('unknown');
+    expect(adapter.getProtocolIdentification().source).toBe('unverified');
     expect(adapter.getProtocolIdentification().protocolId).toBe('unknown');
 
     // Unexpected disconnect moves adapter to error and clears ready status

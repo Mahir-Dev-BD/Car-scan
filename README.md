@@ -41,7 +41,9 @@ disconnected → connecting → connected → initializing → ready → disconn
 
 - Requests are blocked whenever lifecycle state is not `ready`.
 - Duplicate `connect()` calls while connecting, initializing, ready, or disconnecting are rejected with `INVALID_TRANSITION`.
+- All requests are **intentionally serialized** (`requiresSerializedQueue: true`, `maxConcurrentRequests: 1`) through `SerializedRequestQueue`; parallel wire requests are not supported.
 - Pending and queued requests are aborted immediately with `DISCONNECTED_DURING_REQUEST` on explicit disconnect or unexpected transport drop.
+- If an in-flight transport ignores `AbortSignal` and fails to settle after cancellation or timeout, caller promises settle immediately, overlapping physical wire requests remain blocked, the adapter transitions safely to `error` after the confirmation grace window, and disconnecting/reconnecting unblocks fresh connections while discarding stale old-epoch completions.
 - Transport-level failures (`TIMEOUT`, `CANCELLED`, `NOT_CONNECTED`, `DISCONNECTED_DURING_REQUEST`, `TRANSPORT_ERROR`) remain strictly separated from valid communication exchanges that return ECU negative responses (`7F ...`) or malformed ECU frames.
 
 ## Protocol Identification
@@ -57,7 +59,10 @@ disconnected → connecting → connected → initializing → ready → disconn
 - `Unknown`
 - `Unsupported`
 
-Protocol identification distinguishes adapter-reported capabilities (`adapterReportedCapabilities`) from a protocol actually verified through an ECU probe exchange (`source: 'ecu_exchange'`). Failed, timed-out, or unrecognized probes preserve `Unknown` or `Unsupported` and never silently fall back to CAN.
+Protocol identification strictly separates provenance:
+- **Simulated** (`source: 'simulated'`): `SimulatedTransport` explicitly simulates a negotiated link protocol and never claims it was independently verified by an ECU exchange.
+- **Physical** (`source: 'transport_negotiation' | 'adapter_negotiated_metadata'`): Future physical drivers must rely on actual transport bus negotiation or trustworthy adapter-reported negotiated protocol metadata—never static adapter capabilities (`adapter_capability`) or a bare Mode `01 00` response alone.
+- Failed, timed-out, or unrecognized probes preserve `Unknown` or `Unsupported` and never silently fall back to CAN.
 
 ## Safety & Read-Only Constraints
 

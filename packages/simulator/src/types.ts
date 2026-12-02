@@ -35,6 +35,11 @@ export interface SimulatorOptions {
   vehicleProfile: import('@kurumadiag/vehicle-data').VehicleProfile;
   scenario?: SimulationScenarioId;
   latencyMs?: number;
+  /**
+   * Optional explicit simulated link-layer protocol override (e.g. 'iso_9141_2' or 'Unknown').
+   * Used only as simulated negotiation metadata; never treated as physical ECU verification.
+   */
+  simulatedProtocol?: string;
   faultInjection?: Partial<FaultInjectionConfig>;
   /**
    * Optional override for Mode 02 PID 02 trigger DTC.

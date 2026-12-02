@@ -156,7 +156,7 @@ export const DiagnosticSessionSchema = z.object({
       .optional(),
     isSimulated: z.boolean(),
   }),
-  isSimulated: z.literal(true),
+  isSimulated: z.boolean(),
   scenarioLabel: z.string(),
   startedAt: z.string(),
   completedAt: z.string(),

@@ -69,7 +69,9 @@ export function formatProtocolStatusText(
 ): string {
   switch (identification.status) {
     case 'identified':
-      return `Identified: ${identification.label}`;
+      return identification.source === 'simulated'
+        ? `Simulated: ${identification.label}`
+        : `Identified: ${identification.label}`;
     case 'unsupported':
       return `Unsupported: ${identification.label}`;
     case 'failed':

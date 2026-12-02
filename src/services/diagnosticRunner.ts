@@ -72,6 +72,15 @@ export async function runFullDiagnosticScan(
   const startedAt = new Date().toISOString();
   const rawExchanges: RawDiagnosticExchange[] = [];
   const adapterInfo = adapter.getInfo();
+  if ((adapterInfo.adapterKind === 'simulated') !== adapterInfo.isSimulated) {
+    throw new AdapterError(
+      'TRANSPORT_ERROR',
+      `Inconsistent adapter metadata: adapterKind='${adapterInfo.adapterKind}' conflicts with isSimulated=${String(adapterInfo.isSimulated)}.`,
+      { category: 'validation', recoverable: false }
+    );
+  }
+  const isSimulatedSession =
+    adapterInfo.adapterKind === 'simulated' && adapterInfo.isSimulated === true;
   const protocolIdentification = adapter.getProtocolIdentification?.();
   let hasErrors = false;
 
@@ -625,7 +634,7 @@ export async function runFullDiagnosticScan(
   onProgress?.('Scan complete', 100);
 
   const session: DiagnosticSession = {
-    id: `sim-session-${Date.now()}`,
+    id: `${isSimulatedSession ? 'sim-session' : 'diag-session'}-${Date.now()}`,
     vehicleId: vehicle.identity.id,
     vehicleSnapshot: {
       id: vehicle.identity.id,
@@ -642,7 +651,7 @@ export async function runFullDiagnosticScan(
       engine: vehicle.identity.engine,
       fuelType: vehicle.identity.fuelType,
       transmission: vehicle.identity.transmission,
-      isSimulatedExample: true,
+      isSimulatedExample: vehicle.identity.isSimulatedExample,
     },
     adapterInfo: {
       id: adapterInfo.id,
@@ -651,9 +660,9 @@ export async function runFullDiagnosticScan(
       transport: adapterInfo.transport,
       protocol: negotiatedProtocolLabel,
       protocolIdentificationStatus: protocolIdentification?.status,
-      isSimulated: adapterInfo.isSimulated,
+      isSimulated: isSimulatedSession,
     },
-    isSimulated: true,
+    isSimulated: isSimulatedSession,
     scenarioLabel,
     startedAt,
     completedAt,

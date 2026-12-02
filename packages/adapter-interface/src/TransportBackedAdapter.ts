@@ -32,12 +32,17 @@ import {
 export interface TransportBackedAdapterOptions {
   transport: DiagnosticTransport;
   defaultRequestTimeoutMs?: number;
+  /**
+   * Optional override for how long the queue waits for an aborted/timed-out transport
+   * operation to settle before marking the connection in need of disconnect/reconnect recovery.
+   */
+  abortConfirmationGraceMs?: number;
 }
 
 export class TransportBackedAdapter implements DiagnosticAdapter {
   protected readonly transport: DiagnosticTransport;
   private readonly lifecycle = new AdapterLifecycleMachine();
-  private readonly queue = new SerializedRequestQueue();
+  private readonly queue: SerializedRequestQueue;
   private readonly defaultRequestTimeoutMs: number;
 
   private protocolIdentification: ProtocolIdentificationResult;
@@ -51,6 +56,34 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
   constructor(options: TransportBackedAdapterOptions) {
     this.transport = options.transport;
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? 2000;
+    this.queue = new SerializedRequestQueue({
+      abortConfirmationGraceMs: options.abortConfirmationGraceMs,
+      onUnconfirmedOperation: ({ epoch, reason }) => {
+        if (epoch !== this.lifecycle.getConnectionEpoch()) {
+          return;
+        }
+        const state = this.lifecycle.getState();
+        if (state === 'disconnected' || state === 'disconnecting' || state === 'error') {
+          return;
+        }
+        const err = new AdapterError('TRANSPORT_ERROR', reason, {
+          category: 'transport',
+          recoverable: true,
+        });
+        this.emitAdapterEvent({
+          type: 'transport_error',
+          error: {
+            code: 'TRANSPORT_ERROR',
+            category: 'transport',
+            message: reason,
+            recoverable: true,
+          },
+          connectionEpoch: epoch,
+          timestamp: new Date().toISOString(),
+        });
+        this.lifecycle.transition('error', epoch, err);
+      },
+    });
     this.protocolIdentification = createUnknownProtocolIdentification(
       this.transport.getCapabilities().supportedProtocols
     );
@@ -111,8 +144,18 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
     return this.transport;
   }
 
+  /**
+   * Returns effective adapter transport capabilities.
+   * Requests are intentionally serialized through SerializedRequestQueue in Milestone 3A,
+   * so `requiresSerializedQueue` is always `true` and `maxConcurrentRequests` is always `1`.
+   */
   public getTransportCapabilities(): TransportCapabilities {
-    return this.transport.getCapabilities();
+    const raw = this.transport.getCapabilities();
+    return {
+      ...raw,
+      requiresSerializedQueue: true,
+      maxConcurrentRequests: 1,
+    };
   }
 
   public getTransportMetadata(): TransportConnectionMetadata {
@@ -134,6 +177,10 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
 
   public getConnectionEpoch(): number {
     return this.lifecycle.getConnectionEpoch();
+  }
+
+  public hasUnconfirmedWireOperation(): boolean {
+    return this.queue.hasUnconfirmedOperation();
   }
 
   public getStatus(): AdapterConnectionState {
@@ -190,6 +237,16 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
     this.activeTransportEpoch = null;
     try {
       const metadata = await this.transport.connect(options);
+      if ((metadata.adapterKind === 'simulated') !== metadata.isSimulated) {
+        await this.transport
+          .disconnect('Inconsistent adapter simulation metadata')
+          .catch(() => {});
+        throw new AdapterError(
+          'TRANSPORT_ERROR',
+          `Inconsistent transport metadata: adapterKind='${metadata.adapterKind}' conflicts with isSimulated=${String(metadata.isSimulated)}.`,
+          { category: 'validation', recoverable: false }
+        );
+      }
       if (epoch === this.lifecycle.getConnectionEpoch()) {
         this.activeTransportEpoch = metadata.connectionEpoch;
       }
@@ -295,8 +352,9 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
   }
 
   /**
-   * Executes a validated diagnostic request through the serialized queue and underlying transport,
-   * returning the full TransportResponse envelope.
+   * Executes a validated diagnostic request through the intentionally serialized FIFO request
+   * queue and underlying transport. Parallel wire requests are deliberately not supported in
+   * Milestone 3A to protect single-wire OBD-II buses and ELM-style adapters.
    */
   public async sendTransportRequest(
     request: DiagnosticRequest
@@ -311,6 +369,14 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
     }
 
     const meta = this.transport.getMetadata();
+    if ((meta.adapterKind === 'simulated') !== meta.isSimulated) {
+      throw new AdapterError(
+        'TRANSPORT_ERROR',
+        `Inconsistent transport metadata: adapterKind='${meta.adapterKind}' conflicts with isSimulated=${String(meta.isSimulated)}.`,
+        { category: 'validation', recoverable: false }
+      );
+    }
+
     const validated = validateSafeDiagnosticRequest(request, {
       adapterKind: meta.adapterKind,
       isSimulated: meta.isSimulated,
@@ -319,7 +385,6 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
     const epoch = this.lifecycle.getConnectionEpoch();
     const requestId = `req-${epoch}-${++this.requestCounter}`;
     const timeoutMs = validated.timeoutMs ?? this.defaultRequestTimeoutMs;
-    const caps = this.transport.getCapabilities();
 
     const execute = async (queueSignal: AbortSignal): Promise<TransportResponse> => {
       if (epoch !== this.lifecycle.getConnectionEpoch() || !this.lifecycle.isReady()) {
@@ -340,6 +405,14 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
         connectionEpoch: epoch,
         signal: queueSignal,
       });
+
+      if (epoch !== this.lifecycle.getConnectionEpoch() || queueSignal.aborted) {
+        throw new AdapterError(
+          'DISCONNECTED_DURING_REQUEST',
+          'Transport response arrived after cancellation or connection epoch change and was discarded.',
+          { category: 'transport', recoverable: true }
+        );
+      }
 
       this.emitAdapterEvent({
         type: 'request_completed',
@@ -362,17 +435,7 @@ export class TransportBackedAdapter implements DiagnosticAdapter {
       return response;
     };
 
-    if (caps.requiresSerializedQueue) {
-      return this.queue.enqueue({
-        requestId,
-        epoch,
-        timeoutMs,
-        signal: validated.signal,
-        execute,
-      });
-    }
-
-    // Even when a transport allows concurrency, still enforce timeout, signal, and epoch isolation via direct execution
+    // All requests intentionally pass through SerializedRequestQueue (maxConcurrentRequests = 1)
     return this.queue.enqueue({
       requestId,
       epoch,

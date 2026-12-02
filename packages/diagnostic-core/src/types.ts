@@ -197,7 +197,7 @@ export interface DiagnosticSession {
   vehicleId: string;
   vehicleSnapshot: SessionVehicleSnapshot;
   adapterInfo: SessionAdapterInfo;
-  isSimulated: true;
+  isSimulated: boolean;
   scenarioLabel: string;
   startedAt: string;
   completedAt: string;

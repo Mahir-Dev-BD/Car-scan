@@ -148,7 +148,7 @@ export const HistoryPage: React.FC = () => {
                       </span>
                     </td>
                     <td className="px-5 py-3.5 text-slate-700 dark:text-slate-300">
-                      Simulated · {s.scenarioLabel}
+                      {s.isSimulated ? 'Simulated' : 'Physical'} · {s.scenarioLabel}
                     </td>
                     <td className="px-5 py-3.5 font-mono tabular-nums">
                       {s.dtcs.length === 0 ? (

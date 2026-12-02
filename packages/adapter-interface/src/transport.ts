@@ -43,10 +43,19 @@ export type BrowserTransportRequirement = z.infer<
 export const TransportCapabilitiesSchema = z.object({
   transportType: TransportTypeSchema,
   adapterKind: AdapterKindSchema,
+  /**
+   * Milestone 3A intentionally serializes all diagnostic requests through SerializedRequestQueue.
+   * TransportBackedAdapter.getTransportCapabilities() normalizes this to true.
+   */
   requiresSerializedQueue: z.boolean(),
   supportsCancellation: z.boolean(),
   supportsTimeout: z.boolean(),
   supportedProtocols: z.array(ProtocolIdSchema),
+  /**
+   * Maximum concurrent in-flight wire requests supported.
+   * Parallel requests are intentionally NOT supported in Milestone 3A;
+   * TransportBackedAdapter normalizes effective maxConcurrentRequests to 1.
+   */
   maxConcurrentRequests: z.number().int().min(1),
   browserApiRequirement: BrowserTransportRequirementSchema,
   notes: z.string().optional(),
@@ -55,10 +64,12 @@ export const TransportCapabilitiesSchema = z.object({
 export interface TransportCapabilities {
   transportType: TransportType;
   adapterKind: AdapterKind;
+  /** Always enforced as true by TransportBackedAdapter in Milestone 3A for bus safety. */
   requiresSerializedQueue: boolean;
   supportsCancellation: boolean;
   supportsTimeout: boolean;
   supportedProtocols: ProtocolId[];
+  /** Effective value reported by TransportBackedAdapter is always 1 in Milestone 3A. */
   maxConcurrentRequests: number;
   browserApiRequirement: BrowserTransportRequirement;
   notes?: string;
