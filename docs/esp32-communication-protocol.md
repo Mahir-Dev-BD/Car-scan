@@ -46,10 +46,12 @@ The ESP32 firmware **must never** decode PIDs, substitute catalog sample values,
   - **MINOR** (`1.X.0`): Backward-compatible additions (new optional fields or additive message types).
   - **PATCH** (`1.0.X`): Clarifications or strict validation refinements without wire format breaks.
 - Every envelope carries a strict semantic version string in `protocolVersion`.
-- Negotiation starts with the host sending `hello` listing `preferredProtocolVersions`.
-  - If a mutually supported version exists, the adapter replies with `hello_ack` and `protocol_version_supported`.
-  - If no compatible version exists, the adapter replies with `protocol_version_unsupported` carrying `error.code = "UNSUPPORTED_PROTOCOL_VERSION"` and aborts the handshake (`HANDSHAKE_FAILED`).
+- Negotiation starts with the host sending `hello` listing `preferredProtocolVersions` under a unique handshake `correlationId`.
+  - If a mutually supported version exists, the adapter replies with `hello_ack` **followed in order by** `protocol_version_supported`, both carrying the **exact same handshake `correlationId`**.
+  - The handshake only transitions to `handshake_complete` after both `hello_ack` and `protocol_version_supported` succeed with matching `correlationId`, a version advertised in `supportedProtocolVersions`, and envelope `protocolVersion` consistency. Unsolicited, duplicate, stale, out-of-order, or mismatched handshake messages are rejected.
+  - If no compatible version exists, the adapter replies with `protocol_version_unsupported` carrying `error.code = "UNSUPPORTED_PROTOCOL_VERSION"` and the handshake fails (`HANDSHAKE_FAILED`).
 - Unknown fields are rejected at every envelope and payload level (`.strictObject()`).
+- Pending control operations (`hello`, `get_adapter_info`, `get_capabilities`, `connect`, `disconnect`, `heartbeat`, `status_request`) carry deterministic deadlines (`expirePendingOperations`) so abandoned requests are removed and late responses for expired correlations are rejected with `REQUEST_TIMEOUT`.
 
 ---
 
@@ -355,7 +357,8 @@ Error `details` fields automatically strip secret-like keys (`password`, `ssid`,
 - **Stream Buffering (`SerialJsonFrameDecoder`)**:
   - Serial USB chunks arrive in arbitrary byte lengths; partial JSON lines MUST be buffered across `ReadableStream` reads until `\n` arrives.
   - Single reads containing multiple `\n`-delimited lines MUST emit every complete envelope in FIFO order.
-  - UTF-8 multi-byte characters split across chunk boundaries are decoded using streaming `TextDecoder`.
+  - UTF-8 multi-byte characters split across chunk boundaries are decoded using streaming `TextDecoder` with `fatal: true`.
+  - **Strict UTF-8 Rejection & Recovery**: Invalid or truncated UTF-8 byte sequences MUST be rejected with `INVALID_MESSAGE` (never silently replaced with `U+FFFD`), discarding bytes to the next `\n` boundary and recovering cleanly for subsequent valid frames. `reset()` and `flush()` clear all partial line and UTF-8 decoder state between connections.
   - **Memory DoS Protection**: If buffered bytes without `\n` exceed `maxMessageBytes`, the decoder emits `INVALID_MESSAGE`, discards bytes until the next `\n`, and recovers cleanly for subsequent valid messages.
 - **Browser Compatibility & Operational Constraints**:
   - **Requires a Chromium-based desktop browser** with Web Serial API support (`navigator.serial`), served over **HTTPS** (or `localhost`), and requires an **explicit user gesture** to grant port access.
@@ -369,7 +372,8 @@ Error `details` fields automatically strip secret-like keys (`password`, `ssid`,
 ### 9.1 Software Command Safety Rules
 
 - **Strict SAE J1979 Read Allowlist**: Only standard modes `01`, `02` (frame `0` only), `03`, `07`, `09` (`00`, `02`, `04`), and `0A` are permitted on physical adapters.
-- **Mode `04` (Clear DTCs) Strictly Blocked on Physical Hardware**: `Mode 04` is allowed **only** when `adapterKind === "simulated" && isSimulated === true`. Any `Mode 04` request targeting a physical ESP32 adapter is rejected with `UNSUPPORTED_OPERATION` / `COMMAND_REJECTED`.
+- **Mode `04` (Clear DTCs) Strictly Blocked on Physical Hardware**: `Mode 04` is allowed **only** when `adapterKind === "simulated" && isSimulated === true`. Any `Mode 04` request targeting a physical ESP32 adapter—even inside a manually constructed valid JSON envelope—is rejected with `UNSUPPORTED_OPERATION` / `COMMAND_REJECTED` via mandatory context-aware validation (`validateIncomingEsp32DiagnosticRequest`).
+- **Independent Firmware Enforcement Required**: Future ESP32 firmware MUST **independently** validate every incoming `diagnostic_request` (mode, PID, frameNumber/subfunction, `rawBytes` vs `rawHex`, `targetEcuAddress`, and Mode `04` prohibition) against the same KurumaDiag safety allowlist **before transmitting any frame onto the vehicle CAN or K-Line bus**—host-side validation alone is never trusted as the sole safety barrier.
 - **Target Address Allowlist**: Only standard OBD-II functional/ECM/TCM addresses (`7DF`, `7E0`–`7E7`, `18DB33F1`, `18DAxxF1`, `33`, `10`, `18`) are permitted.
 - **Explicitly Prohibited Operations**:
   - No raw AT / ELM327 command passthrough (`ATZ`, `ATSP`, etc.).

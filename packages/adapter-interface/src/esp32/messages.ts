@@ -225,6 +225,14 @@ export const DiagnosticRequestPayloadSchema = z.strictObject({
 
   switch (req.mode) {
     case '01': {
+      if (req.frameNumber !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Mode 01 does not accept frameNumber/subfunction (received ${req.frameNumber}).`,
+          path: ['frameNumber'],
+        });
+        return;
+      }
       if (!req.pid || !ALLOWED_MODE01_PIDS.has(req.pid)) {
         ctx.addIssue({
           code: 'custom',
@@ -273,6 +281,22 @@ export const DiagnosticRequestPayloadSchema = z.strictObject({
     case '04':
     case '07':
     case '0A': {
+      if (req.pid !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Mode ${req.mode} does not accept a PID parameter ("${req.pid}").`,
+          path: ['pid'],
+        });
+        return;
+      }
+      if (req.frameNumber !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Mode ${req.mode} does not accept a frameNumber/subfunction parameter (${req.frameNumber}).`,
+          path: ['frameNumber'],
+        });
+        return;
+      }
       if (req.rawHex !== req.mode) {
         ctx.addIssue({
           code: 'custom',
@@ -283,6 +307,14 @@ export const DiagnosticRequestPayloadSchema = z.strictObject({
       break;
     }
     case '09': {
+      if (req.frameNumber !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Mode 09 does not accept frameNumber/subfunction (received ${req.frameNumber}).`,
+          path: ['frameNumber'],
+        });
+        return;
+      }
       if (!req.pid || !ALLOWED_MODE09_PIDS.has(req.pid)) {
         ctx.addIssue({
           code: 'custom',
@@ -599,6 +631,7 @@ export type Esp32MessageByType<T extends Esp32MessageType> = Extract<
 export interface Esp32ParseOptions {
   supportedVersions?: readonly string[];
   maxMessageBytes?: number;
+  safetyContext?: RequestSafetyContext;
 }
 
 export type Esp32ParseResult =
@@ -753,6 +786,23 @@ export function parseEsp32Envelope(
     };
   }
 
+  if (parsed.data.type === 'diagnostic_request' && options?.safetyContext) {
+    const safetyResult = validateDiagnosticRequestSafety(
+      parsed.data,
+      options.safetyContext
+    );
+    if (!safetyResult.ok) {
+      return {
+        ok: false,
+        error: safetyResult.error,
+        rawType: parsed.data.type,
+        messageId: parsed.data.messageId,
+        correlationId: parsed.data.correlationId,
+        protocolVersion: parsed.data.protocolVersion,
+      };
+    }
+  }
+
   return { ok: true, message: parsed.data };
 }
 
@@ -854,25 +904,158 @@ export function createEsp32DiagnosticRequestEnvelope(
   return parsed.data as Esp32MessageByType<'diagnostic_request'>;
 }
 
+export type IncomingDiagnosticRequestValidationResult =
+  | {
+      ok: true;
+      envelope: Esp32MessageByType<'diagnostic_request'>;
+    }
+  | {
+      ok: false;
+      error: Esp32ProtocolError;
+    };
+
+function validateDiagnosticRequestSafety(
+  envelope: Esp32MessageByType<'diagnostic_request'>,
+  context: RequestSafetyContext
+): IncomingDiagnosticRequestValidationResult {
+  if ((context.adapterKind === 'simulated') !== context.isSimulated) {
+    return {
+      ok: false,
+      error: createEsp32ProtocolError(
+        'UNSUPPORTED_OPERATION',
+        `Inconsistent adapter safety context: adapterKind="${context.adapterKind}" conflicts with isSimulated=${String(context.isSimulated)}.`,
+        {
+          details: {
+            adapterKind: context.adapterKind,
+            isSimulated: context.isSimulated,
+          },
+        }
+      ),
+    };
+  }
+
+  const req = envelope.payload;
+
+  // Verify rawBytes matches rawHex byte-for-byte even for manually constructed objects
+  const bytesHex = req.rawBytes
+    .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+    .join(' ');
+  if (bytesHex !== req.rawHex) {
+    return {
+      ok: false,
+      error: createEsp32ProtocolError(
+        'INVALID_MESSAGE',
+        `rawBytes "${bytesHex}" do not match rawHex "${req.rawHex}".`
+      ),
+    };
+  }
+
+  // Verify targetEcuAddress if provided
+  if (
+    req.targetEcuAddress !== undefined &&
+    !SAFE_OBD_ECU_TARGET_REGEX.test(req.targetEcuAddress)
+  ) {
+    return {
+      ok: false,
+      error: createEsp32ProtocolError(
+        'UNSUPPORTED_OPERATION',
+        `targetEcuAddress "${req.targetEcuAddress}" is outside the safe standard OBD-II allowlist.`
+      ),
+    };
+  }
+
+  try {
+    validateSafeDiagnosticRequest(
+      {
+        mode: req.mode as ObdServiceMode,
+        pid: req.pid,
+        frameNumber: req.frameNumber,
+        rawCommand: req.rawHex,
+        timeoutMs: req.timeoutMs,
+      },
+      context
+    );
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : 'Diagnostic request rejected by KurumaDiag safety policy.';
+    return {
+      ok: false,
+      error: createEsp32ProtocolError('UNSUPPORTED_OPERATION', message, {
+        details: {
+          mode: req.mode,
+          adapterKind: context.adapterKind,
+          isSimulated: context.isSimulated,
+        },
+      }),
+    };
+  }
+
+  return { ok: true, envelope };
+}
+
 /**
- * Additional safety validation for an already-parsed `diagnostic_request` envelope
+ * Mandatory context-aware validator for incoming wire `diagnostic_request` messages
+ * (whether raw JSON strings, manually constructed JSON objects, or parsed envelopes).
+ *
+ * Enforces:
+ * - Adapter kind & simulation status consistency
+ * - Diagnostic mode, PID, frameNumber/subfunction, rawBytes vs rawHex, and targetEcuAddress
+ * - KurumaDiag safety allowlist (Mode 04 strictly rejected on physical/unknown adapters)
+ */
+export function validateIncomingEsp32DiagnosticRequest(
+  input: string | unknown,
+  context: RequestSafetyContext,
+  options?: Omit<Esp32ParseOptions, 'safetyContext'>
+): IncomingDiagnosticRequestValidationResult {
+  if ((context.adapterKind === 'simulated') !== context.isSimulated) {
+    return {
+      ok: false,
+      error: createEsp32ProtocolError(
+        'UNSUPPORTED_OPERATION',
+        `Inconsistent adapter safety context: adapterKind="${context.adapterKind}" conflicts with isSimulated=${String(context.isSimulated)}.`
+      ),
+    };
+  }
+
+  const parsed = parseEsp32Envelope(input, {
+    ...options,
+    safetyContext: context,
+  });
+
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error };
+  }
+
+  if (parsed.message.type !== 'diagnostic_request') {
+    return {
+      ok: false,
+      error: createEsp32ProtocolError(
+        'INVALID_MESSAGE',
+        `Expected "diagnostic_request" envelope, received "${parsed.message.type}".`
+      ),
+    };
+  }
+
+  return validateDiagnosticRequestSafety(parsed.message, context);
+}
+
+/**
+ * Mandatory safety assertion for an incoming `diagnostic_request` envelope
  * before forwarding to a physical or simulated adapter.
  */
 export function assertEsp32DiagnosticRequestAllowed(
   envelope: Esp32MessageByType<'diagnostic_request'>,
   context: RequestSafetyContext
 ): void {
-  const req = envelope.payload;
-  validateSafeDiagnosticRequest(
-    {
-      mode: req.mode as ObdServiceMode,
-      pid: req.pid,
-      frameNumber: req.frameNumber,
-      rawCommand: req.rawHex,
-      timeoutMs: req.timeoutMs,
-    },
-    context
-  );
+  const result = validateIncomingEsp32DiagnosticRequest(envelope, context);
+  if (!result.ok) {
+    throw new AdapterError('COMMAND_REJECTED', result.error.message, {
+      category: 'safety',
+      recoverable: result.error.recoverable,
+    });
+  }
 }
 
 export function mapDiagnosticOutcomeToEcuClassification(

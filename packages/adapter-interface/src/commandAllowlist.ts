@@ -29,6 +29,14 @@ export function validateSafeDiagnosticRequest(
   request: DiagnosticRequest,
   context: RequestSafetyContext
 ): ValidatedDiagnosticRequest {
+  if ((context.adapterKind === 'simulated') !== context.isSimulated) {
+    throw new AdapterError(
+      'COMMAND_REJECTED',
+      `Inconsistent adapter safety context: adapterKind="${context.adapterKind}" conflicts with isSimulated=${String(context.isSimulated)}.`,
+      { category: 'safety', recoverable: false }
+    );
+  }
+
   const schemaResult = DiagnosticRequestSchema.safeParse(request);
   if (!schemaResult.success) {
     throw new AdapterError(
@@ -52,6 +60,13 @@ export function validateSafeDiagnosticRequest(
 
   switch (request.mode) {
     case '01': {
+      if (request.frameNumber !== undefined) {
+        throw new AdapterError(
+          'COMMAND_REJECTED',
+          `Mode 01 does not accept frameNumber/subfunction parameter (received ${request.frameNumber}).`,
+          { category: 'safety', recoverable: true }
+        );
+      }
       if (!normalizedPid || !ALLOWED_MODE01_PIDS.has(normalizedPid)) {
         throw new AdapterError(
           'COMMAND_REJECTED',
@@ -100,6 +115,13 @@ export function validateSafeDiagnosticRequest(
     case '03':
     case '07':
     case '0A': {
+      if (request.pid !== undefined || request.frameNumber !== undefined) {
+        throw new AdapterError(
+          'COMMAND_REJECTED',
+          `Mode ${request.mode} does not accept PID or frameNumber subfunctions.`,
+          { category: 'safety', recoverable: true }
+        );
+      }
       if (normalizedCommand !== request.mode) {
         throw new AdapterError(
           'COMMAND_REJECTED',
@@ -118,6 +140,13 @@ export function validateSafeDiagnosticRequest(
           { category: 'safety', recoverable: true }
         );
       }
+      if (request.pid !== undefined || request.frameNumber !== undefined) {
+        throw new AdapterError(
+          'COMMAND_REJECTED',
+          'Mode 04 does not accept PID or frameNumber subfunctions.',
+          { category: 'safety', recoverable: true }
+        );
+      }
       if (normalizedCommand !== '04') {
         throw new AdapterError(
           'COMMAND_REJECTED',
@@ -129,6 +158,13 @@ export function validateSafeDiagnosticRequest(
     }
 
     case '09': {
+      if (request.frameNumber !== undefined) {
+        throw new AdapterError(
+          'COMMAND_REJECTED',
+          `Mode 09 does not accept frameNumber parameter (received ${request.frameNumber}).`,
+          { category: 'safety', recoverable: true }
+        );
+      }
       if (!normalizedPid || !ALLOWED_MODE09_PIDS.has(normalizedPid)) {
         throw new AdapterError(
           'COMMAND_REJECTED',

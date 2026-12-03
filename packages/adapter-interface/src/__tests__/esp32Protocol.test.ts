@@ -23,6 +23,7 @@ import {
   parseEsp32Envelope,
   SerialJsonFrameDecoder,
   serializeEsp32Envelope,
+  validateIncomingEsp32DiagnosticRequest,
   type Esp32HardwareCapabilities,
   type Esp32ProtocolMessage,
   type Esp32ProtocolState,
@@ -1128,6 +1129,739 @@ describe('ESP32 Communication Protocol Specification (Milestone 3B.1)', () => {
         new AdapterError('TIMEOUT', 'Timed out')
       );
       expect(roundTripped.code).toBe('REQUEST_TIMEOUT');
+    });
+  });
+
+  describe('8. Handshake correlation integrity (Milestone 3B.1.1)', () => {
+    function makeHelloAck(
+      correlationId: string,
+      overrides?: Partial<{
+        protocolVersion: string;
+        negotiatedProtocolVersion: string;
+        supportedProtocolVersions: string[];
+      }>
+    ): Esp32ProtocolMessage {
+      return {
+        protocolVersion: overrides?.protocolVersion ?? '1.0.0',
+        type: 'hello_ack',
+        messageId: `${correlationId}-ack`,
+        correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          adapterId: 'esp32-can-01',
+          adapterName: 'KurumaDiag ESP32 Bridge',
+          adapterKind: 'physical',
+          firmwareVersion: '1.0.0-spec',
+          negotiatedProtocolVersion:
+            overrides?.negotiatedProtocolVersion ?? '1.0.0',
+          supportedProtocolVersions:
+            overrides?.supportedProtocolVersions ?? ['1.0.0'],
+          maxMessageBytes: 16384,
+        },
+      };
+    }
+
+    function makeVersionSupported(
+      correlationId: string,
+      overrides?: Partial<{
+        protocolVersion: string;
+        selectedVersion: string;
+        supportedVersions: string[];
+      }>
+    ): Esp32ProtocolMessage {
+      return {
+        protocolVersion: overrides?.protocolVersion ?? '1.0.0',
+        type: 'protocol_version_supported',
+        messageId: `${correlationId}-ver`,
+        correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          selectedVersion: overrides?.selectedVersion ?? '1.0.0',
+          supportedVersions: overrides?.supportedVersions ?? ['1.0.0'],
+        },
+      };
+    }
+
+    it('requires both hello_ack and protocol_version_supported in order with matching correlationId before handshake_complete', () => {
+      const session = new Esp32ProtocolSession();
+      const hello = session.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+
+      const ackRes = session.handleIncoming(makeHelloAck(hello.correlationId));
+      expect(ackRes.accepted).toBe(true);
+      // Must NOT be handshake_complete yet until protocol_version_supported arrives
+      expect(session.getPhase()).toBe('negotiating');
+      expect(() => session.createGetCapabilitiesRequest()).toThrowError(
+        AdapterError
+      );
+
+      const verRes = session.handleIncoming(
+        makeVersionSupported(hello.correlationId)
+      );
+      expect(verRes.accepted).toBe(true);
+      expect(session.getPhase()).toBe('handshake_complete');
+      expect(session.getNegotiatedProtocolVersion()).toBe('1.0.0');
+    });
+
+    it('rejects wrong correlationId on hello_ack and protocol_version_supported', () => {
+      const session = new Esp32ProtocolSession();
+      const hello = session.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+
+      const wrongAck = session.handleIncoming(makeHelloAck('wrong-corr-1'));
+      expect(wrongAck.accepted).toBe(false);
+      if (!wrongAck.accepted) {
+        expect(wrongAck.anomaly).toBe('unknown_or_out_of_order_correlation');
+      }
+      expect(session.getPhase()).toBe('negotiating');
+
+      // Correct hello_ack succeeds, then wrong correlationId on protocol_version_supported is rejected
+      expect(
+        session.handleIncoming(makeHelloAck(hello.correlationId)).accepted
+      ).toBe(true);
+      const wrongVer = session.handleIncoming(
+        makeVersionSupported('wrong-corr-2')
+      );
+      expect(wrongVer.accepted).toBe(false);
+      if (!wrongVer.accepted) {
+        expect(wrongVer.anomaly).toBe('unknown_or_out_of_order_correlation');
+      }
+      expect(session.getPhase()).toBe('negotiating');
+    });
+
+    it('rejects unsolicited protocol_version_supported when no handshake is pending or after completion', () => {
+      const session = new Esp32ProtocolSession();
+      const unsolicited = session.handleIncoming(
+        makeVersionSupported('hello-99')
+      );
+      expect(unsolicited.accepted).toBe(false);
+      expect(session.getPhase()).toBe('uninitialized');
+      expect(session.getNegotiatedProtocolVersion()).toBeNull();
+
+      // Complete valid handshake then feed another unsolicited version confirmation
+      const hello = session.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+      expect(
+        session.handleIncoming(makeHelloAck(hello.correlationId)).accepted
+      ).toBe(true);
+      expect(
+        session.handleIncoming(makeVersionSupported(hello.correlationId))
+          .accepted
+      ).toBe(true);
+
+      const postComplete = session.handleIncoming(
+        makeVersionSupported('hello-extra')
+      );
+      expect(postComplete.accepted).toBe(false);
+    });
+
+    it('rejects duplicate handshake responses (duplicate hello_ack and duplicate protocol_version_supported)', () => {
+      const session = new Esp32ProtocolSession();
+      const hello = session.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+
+      const ack = makeHelloAck(hello.correlationId);
+      expect(session.handleIncoming(ack).accepted).toBe(true);
+
+      const dupAckBeforeConfirm = session.handleIncoming(ack);
+      expect(dupAckBeforeConfirm.accepted).toBe(false);
+      if (!dupAckBeforeConfirm.accepted) {
+        expect(dupAckBeforeConfirm.anomaly).toBe('duplicate_response');
+      }
+
+      const ver = makeVersionSupported(hello.correlationId);
+      expect(session.handleIncoming(ver).accepted).toBe(true);
+
+      const dupAckAfter = session.handleIncoming(ack);
+      expect(dupAckAfter.accepted).toBe(false);
+      if (!dupAckAfter.accepted) {
+        expect(dupAckAfter.anomaly).toBe('duplicate_response');
+      }
+
+      const dupVerAfter = session.handleIncoming(ver);
+      expect(dupVerAfter.accepted).toBe(false);
+      if (!dupVerAfter.accepted) {
+        expect(dupVerAfter.anomaly).toBe('duplicate_response');
+      }
+    });
+
+    it('rejects out-of-order protocol_version_supported arriving before hello_ack', () => {
+      const session = new Esp32ProtocolSession();
+      const hello = session.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+
+      const outOfOrder = session.handleIncoming(
+        makeVersionSupported(hello.correlationId)
+      );
+      expect(outOfOrder.accepted).toBe(false);
+      if (!outOfOrder.accepted) {
+        expect(outOfOrder.anomaly).toBe('unknown_or_out_of_order_correlation');
+      }
+      expect(session.getPhase()).toBe('negotiating');
+      expect(session.getNegotiatedProtocolVersion()).toBeNull();
+    });
+
+    it('rejects version mismatches and versions not advertised by the adapter', () => {
+      // 1. Selected version not advertised in hello_ack.supportedProtocolVersions
+      const session1 = new Esp32ProtocolSession();
+      const hello1 = session1.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+      const unadvertisedAck = session1.handleIncoming(
+        makeHelloAck(hello1.correlationId, {
+          negotiatedProtocolVersion: '1.0.0',
+          supportedProtocolVersions: ['0.9.0'],
+        })
+      );
+      expect(unadvertisedAck.accepted).toBe(false);
+      expect(session1.getPhase()).toBe('handshake_failed');
+
+      // 2. selectedVersion in protocol_version_supported not advertised in its supportedVersions
+      const session2 = new Esp32ProtocolSession();
+      const hello2 = session2.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+      expect(
+        session2.handleIncoming(makeHelloAck(hello2.correlationId)).accepted
+      ).toBe(true);
+      const unadvertisedVer = session2.handleIncoming(
+        makeVersionSupported(hello2.correlationId, {
+          selectedVersion: '1.0.0',
+          supportedVersions: ['1.1.0'],
+        })
+      );
+      expect(unadvertisedVer.accepted).toBe(false);
+      expect(session2.getPhase()).toBe('handshake_failed');
+
+      // 3. Version mismatch between hello_ack and protocol_version_supported (e.g. 1.0.0 vs 1.1.0)
+      const session3 = new Esp32ProtocolSession();
+      const hello3 = session3.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+      expect(
+        session3.handleIncoming(makeHelloAck(hello3.correlationId)).accepted
+      ).toBe(true);
+      const mismatchVer = session3.handleIncoming(
+        makeVersionSupported(hello3.correlationId, {
+          selectedVersion: '1.1.0',
+          supportedVersions: ['1.0.0', '1.1.0'],
+        })
+      );
+      expect(mismatchVer.accepted).toBe(false);
+      expect(session3.getPhase()).toBe('handshake_failed');
+
+      // 4. Envelope protocolVersion inconsistent with negotiated/selected version
+      const session4 = new Esp32ProtocolSession();
+      const hello4 = session4.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        preferredProtocolVersions: ['1.0.0', '0.9.0'],
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+      // hello_ack has envelope protocolVersion 1.0.0, but claims negotiatedProtocolVersion 0.9.0
+      const envMismatch = session4.handleIncoming(
+        makeHelloAck(hello4.correlationId, {
+          protocolVersion: '1.0.0',
+          negotiatedProtocolVersion: '0.9.0',
+          supportedProtocolVersions: ['0.9.0', '1.0.0'],
+        })
+      );
+      expect(envMismatch.accepted).toBe(false);
+      expect(session4.getPhase()).toBe('handshake_failed');
+    });
+  });
+
+  describe('9. Context-aware wire Mode 04 & safety enforcement (Milestone 3B.1.1)', () => {
+    it('rejects manually constructed Mode 04 JSON envelopes on physical and unknown adapters while permitting simulated Mode 04', () => {
+      const manualMode04Json = JSON.stringify({
+        protocolVersion: '1.0.0',
+        type: 'diagnostic_request',
+        messageId: 'manual-m04',
+        correlationId: 'manual-m04',
+        timestamp: FIXED_TS,
+        payload: {
+          requestId: 'manual-m04',
+          mode: '04',
+          rawBytes: [0x04],
+          rawHex: '04',
+          targetEcuAddress: '7DF',
+          timeoutMs: 2000,
+        },
+      });
+
+      // Physical adapter rejects manually constructed Mode 04 JSON
+      const physCheck = validateIncomingEsp32DiagnosticRequest(manualMode04Json, {
+        adapterKind: 'physical',
+        isSimulated: false,
+      });
+      expect(physCheck.ok).toBe(false);
+      if (!physCheck.ok) {
+        expect(physCheck.error.code).toBe('UNSUPPORTED_OPERATION');
+      }
+
+      // Unknown adapter also rejects manually constructed Mode 04 JSON
+      const unkCheck = validateIncomingEsp32DiagnosticRequest(manualMode04Json, {
+        adapterKind: 'unknown',
+        isSimulated: false,
+      });
+      expect(unkCheck.ok).toBe(false);
+
+      // parseEsp32Envelope with safetyContext also rejects Mode 04 for physical adapters
+      const parsedWithCtx = parseEsp32Envelope(manualMode04Json, {
+        safetyContext: { adapterKind: 'physical', isSimulated: false },
+      });
+      expect(parsedWithCtx.ok).toBe(false);
+      if (!parsedWithCtx.ok) {
+        expect(parsedWithCtx.error.code).toBe('UNSUPPORTED_OPERATION');
+      }
+
+      // Physical Esp32ProtocolSession rejects manual Mode 04 envelope
+      const physicalSession = new Esp32ProtocolSession();
+      completeHandshakeAndConnect(physicalSession);
+      expect(
+        physicalSession.validateIncomingDiagnosticRequest(manualMode04Json).ok
+      ).toBe(false);
+      const inboundRes = physicalSession.handleIncoming(manualMode04Json);
+      expect(inboundRes.accepted).toBe(false);
+      if (!inboundRes.accepted) {
+        expect(inboundRes.anomaly).toBe('safety_rejected');
+        expect(inboundRes.error.code).toBe('UNSUPPORTED_OPERATION');
+      }
+
+      // Simulated adapter continues to allow simulated Mode 04
+      const simCheck = validateIncomingEsp32DiagnosticRequest(manualMode04Json, {
+        adapterKind: 'simulated',
+        isSimulated: true,
+      });
+      expect(simCheck.ok).toBe(true);
+    });
+
+    it('rejects inconsistent safety context and manually tampered rawBytes, targetEcuAddress, PID, or frameNumber', () => {
+      const validReadObj = {
+        protocolVersion: '1.0.0',
+        type: 'diagnostic_request',
+        messageId: 'manual-01',
+        correlationId: 'manual-01',
+        timestamp: FIXED_TS,
+        payload: {
+          requestId: 'manual-01',
+          mode: '01',
+          pid: '0C',
+          rawBytes: [0x01, 0x0c],
+          rawHex: '01 0C',
+          targetEcuAddress: '7DF',
+          timeoutMs: 2000,
+        },
+      };
+
+      // Inconsistent context (spoofed isSimulated: true on physical adapter) must fail
+      const spoofedCtx = validateIncomingEsp32DiagnosticRequest(validReadObj, {
+        adapterKind: 'physical',
+        isSimulated: true,
+      });
+      expect(spoofedCtx.ok).toBe(false);
+
+      // Unexpected frameNumber on Mode 01
+      const badFrame = validateIncomingEsp32DiagnosticRequest(
+        {
+          ...validReadObj,
+          payload: { ...validReadObj.payload, frameNumber: 0 },
+        },
+        { adapterKind: 'physical', isSimulated: false }
+      );
+      expect(badFrame.ok).toBe(false);
+
+      // Unexpected PID on Mode 03
+      const badMode03 = validateIncomingEsp32DiagnosticRequest(
+        {
+          ...validReadObj,
+          payload: {
+            requestId: 'manual-01',
+            mode: '03',
+            pid: '00',
+            rawBytes: [0x03],
+            rawHex: '03',
+            timeoutMs: 2000,
+          },
+        },
+        { adapterKind: 'physical', isSimulated: false }
+      );
+      expect(badMode03.ok).toBe(false);
+
+      // Disallowed ECU target address (720)
+      const badAddress = validateIncomingEsp32DiagnosticRequest(
+        {
+          ...validReadObj,
+          payload: { ...validReadObj.payload, targetEcuAddress: '720' },
+        },
+        { adapterKind: 'physical', isSimulated: false }
+      );
+      expect(badAddress.ok).toBe(false);
+
+      // Mismatched rawBytes vs rawHex
+      const badBytes = validateIncomingEsp32DiagnosticRequest(
+        {
+          ...validReadObj,
+          payload: { ...validReadObj.payload, rawBytes: [0x01, 0x0d] },
+        },
+        { adapterKind: 'physical', isSimulated: false }
+      );
+      expect(badBytes.ok).toBe(false);
+    });
+  });
+
+  describe('10. Strict UTF-8 validation and state reset in SerialJsonFrameDecoder (Milestone 3B.1.1)', () => {
+    it('supports streaming multi-byte UTF-8 across chunk boundaries', () => {
+      const msg: Esp32ProtocolMessage = {
+        protocolVersion: '1.0.0',
+        type: 'disconnect',
+        messageId: 'disc-utf8',
+        correlationId: 'disc-utf8',
+        timestamp: FIXED_TS,
+        payload: { reason: '切断 €100 🚗' },
+      };
+
+      const bytes = new TextEncoder().encode(encodeSerialJsonFrame(msg));
+      // Find index inside multi-byte UTF-8 sequence '€' (0xE2 0x82 0xAC)
+      const euroStart = bytes.indexOf(0xe2);
+      expect(euroStart).toBeGreaterThan(0);
+
+      const decoder = new SerialJsonFrameDecoder();
+      expect(decoder.push(bytes.subarray(0, euroStart + 1))).toEqual([]);
+      expect(decoder.push(bytes.subarray(euroStart + 1, euroStart + 2))).toEqual(
+        []
+      );
+      const out = decoder.push(bytes.subarray(euroStart + 2));
+      expect(out).toHaveLength(1);
+      expect(out[0].ok).toBe(true);
+      if (out[0].ok) {
+        expect(out[0].message).toEqual(msg);
+      }
+    });
+
+    it('rejects invalid UTF-8 bytes with INVALID_MESSAGE instead of U+FFFD and recovers for subsequent frames', () => {
+      const validMsg: Esp32ProtocolMessage = {
+        protocolVersion: '1.0.0',
+        type: 'heartbeat',
+        messageId: 'hb-utf8-ok',
+        correlationId: 'hb-utf8-ok',
+        timestamp: FIXED_TS,
+        payload: { sequence: 7 },
+      };
+      const validBytes = new TextEncoder().encode(encodeSerialJsonFrame(validMsg));
+
+      const decoder = new SerialJsonFrameDecoder();
+
+      // Chunk containing invalid UTF-8 (0xFF, 0xFE) terminated by \n, followed by a valid frame
+      const badThenGood = new Uint8Array([
+        0x7b,
+        0xff,
+        0xfe,
+        0x0a,
+        ...validBytes,
+      ]);
+      const outcomes1 = decoder.push(badThenGood);
+      expect(outcomes1).toHaveLength(2);
+      expect(outcomes1[0].ok).toBe(false);
+      if (!outcomes1[0].ok) {
+        expect(outcomes1[0].error.code).toBe('INVALID_MESSAGE');
+      }
+      expect(outcomes1[1].ok).toBe(true);
+      if (outcomes1[1].ok) {
+        expect(outcomes1[1].message).toEqual(validMsg);
+      }
+
+      // Split invalid UTF-8 sequence without newline first, then newline + valid frame in next chunk
+      const splitBad1 = new Uint8Array([0x7b, 0x22, 0x80]); // lone continuation byte 0x80
+      const outSplit1 = decoder.push(splitBad1);
+      expect(outSplit1).toHaveLength(1);
+      expect(outSplit1[0].ok).toBe(false);
+      if (!outSplit1[0].ok) {
+        expect(outSplit1[0].error.code).toBe('INVALID_MESSAGE');
+      }
+
+      const splitBad2 = new Uint8Array([0x22, 0x7d, 0x0a, ...validBytes]);
+      const outSplit2 = decoder.push(splitBad2);
+      expect(outSplit2).toHaveLength(1);
+      expect(outSplit2[0].ok).toBe(true);
+    });
+
+    it('does not leak partial UTF-8 decoder state across reset() or flush()', () => {
+      const validMsg: Esp32ProtocolMessage = {
+        protocolVersion: '1.0.0',
+        type: 'heartbeat',
+        messageId: 'hb-clean',
+        correlationId: 'hb-clean',
+        timestamp: FIXED_TS,
+        payload: { sequence: 9 },
+      };
+      const validBytes = new TextEncoder().encode(encodeSerialJsonFrame(validMsg));
+
+      const decoder = new SerialJsonFrameDecoder();
+      // Push incomplete 3-byte UTF-8 prefix (0xE2 0x82) from an abruptly dropped connection
+      expect(decoder.push(new Uint8Array([0x7b, 0xe2, 0x82]))).toEqual([]);
+      expect(decoder.getBufferedByteLength()).toBe(3);
+
+      // Reset must wipe both line buffer and TextDecoder internal UTF-8 state
+      decoder.reset();
+      expect(decoder.getBufferedByteLength()).toBe(0);
+
+      // Fresh valid frame on next connection must decode cleanly (would fail if 0xE2 0x82 leaked!)
+      const afterReset = decoder.push(validBytes);
+      expect(afterReset).toHaveLength(1);
+      expect(afterReset[0].ok).toBe(true);
+
+      // Incomplete UTF-8 sequence followed by flush() must report INVALID_MESSAGE and leave zero state
+      expect(decoder.push(new Uint8Array([0x7b, 0xe2, 0x82]))).toEqual([]);
+      const flushed = decoder.flush();
+      expect(flushed).toHaveLength(1);
+      expect(flushed[0].ok).toBe(false);
+      if (!flushed[0].ok) {
+        expect(flushed[0].error.code).toBe('INVALID_MESSAGE');
+      }
+      expect(decoder.getBufferedByteLength()).toBe(0);
+
+      const afterFlush = decoder.push(validBytes);
+      expect(afterFlush).toHaveLength(1);
+      expect(afterFlush[0].ok).toBe(true);
+    });
+  });
+
+  describe('11. Control-request timeout & cleanup across all 7 control operations (Milestone 3B.1.1)', () => {
+    it('expires pending handshake cleanly and rejects late hello_ack / protocol_version_supported', () => {
+      let currentMs = 1_000_000;
+      const session = new Esp32ProtocolSession({
+        now: () => currentMs,
+        controlTimeoutMs: 500,
+      });
+
+      const hello = session.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+      expect(session.getPendingControlOperations()).toHaveLength(1);
+
+      currentMs += 500;
+      const expired = session.expirePendingOperations();
+      expect(expired).toHaveLength(1);
+      expect(expired[0].type).toBe('hello');
+      expect(expired[0].correlationId).toBe(hello.correlationId);
+      expect(expired[0].error.code).toBe('REQUEST_TIMEOUT');
+      expect(session.getPendingControlOperations()).toHaveLength(0);
+      expect(session.getPhase()).toBe('handshake_failed');
+
+      // Late hello_ack must be rejected
+      const lateAck = session.handleIncoming({
+        protocolVersion: '1.0.0',
+        type: 'hello_ack',
+        messageId: 'late-ack',
+        correlationId: hello.correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          adapterId: 'esp32-can-01',
+          adapterName: 'Bridge',
+          adapterKind: 'physical',
+          firmwareVersion: '1.0.0',
+          negotiatedProtocolVersion: '1.0.0',
+          supportedProtocolVersions: ['1.0.0'],
+          maxMessageBytes: 16384,
+        },
+      });
+      expect(lateAck.accepted).toBe(false);
+      if (!lateAck.accepted) {
+        expect(lateAck.anomaly).toBe('expired_correlation');
+        expect(lateAck.error.code).toBe('REQUEST_TIMEOUT');
+      }
+
+      // Session can recover cleanly with a fresh handshake
+      const helloRetry = session.createHello({
+        clientName: 'KurumaDiag',
+        clientVersion: '0.1.0',
+        transportChannel: 'web_serial',
+        timestamp: FIXED_TS,
+      });
+      expect(helloRetry.correlationId).not.toBe(hello.correlationId);
+      expect(session.getPhase()).toBe('negotiating');
+    });
+
+    it('expires and rejects late responses for adapter_info, capabilities, connect, disconnect, heartbeat, and status_request', () => {
+      let currentMs = 2_000_000;
+      const session = new Esp32ProtocolSession({
+        now: () => currentMs,
+        controlTimeoutMs: 400,
+      });
+
+      completeHandshakeAndConnect(session);
+
+      // 1. get_adapter_info expiration
+      const infoReq = session.createGetAdapterInfoRequest({ timestamp: FIXED_TS });
+      currentMs += 400;
+      expect(session.expirePendingOperations().map((e) => e.type)).toEqual([
+        'get_adapter_info',
+      ]);
+      expect(session.getPendingControlOperations()).toHaveLength(0);
+      const lateInfo = session.handleIncoming({
+        protocolVersion: '1.0.0',
+        type: 'adapter_info',
+        messageId: 'late-info',
+        correlationId: infoReq.correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          adapterId: 'esp32-can-01',
+          adapterName: 'Bridge',
+          adapterKind: 'physical',
+          firmwareVersion: '1.0.0',
+          hardwareRevision: 'rev-a',
+          transportChannel: 'web_serial',
+          lifecycleState: 'ready',
+          protocolState: makePhysicalVerifiedProtocolState(),
+          isSimulated: false,
+        },
+      });
+      expect(lateInfo.accepted).toBe(false);
+      if (!lateInfo.accepted) expect(lateInfo.anomaly).toBe('expired_correlation');
+
+      // 2. get_capabilities expiration
+      const capsReq = session.createGetCapabilitiesRequest({
+        timestamp: FIXED_TS,
+      });
+      currentMs += 400;
+      expect(session.expirePendingOperations().map((e) => e.type)).toEqual([
+        'get_capabilities',
+      ]);
+      const lateCaps = session.handleIncoming({
+        protocolVersion: '1.0.0',
+        type: 'capabilities',
+        messageId: 'late-caps',
+        correlationId: capsReq.correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          capabilities: makePhysicalCapabilities(),
+          protocolState: makePhysicalVerifiedProtocolState(),
+        },
+      });
+      expect(lateCaps.accepted).toBe(false);
+      if (!lateCaps.accepted) expect(lateCaps.anomaly).toBe('expired_correlation');
+
+      // 3. heartbeat expiration
+      const hbReq = session.createHeartbeatRequest(1, { timestamp: FIXED_TS });
+      currentMs += 400;
+      const lateHb = session.handleIncoming({
+        protocolVersion: '1.0.0',
+        type: 'heartbeat_ack',
+        messageId: 'late-hb',
+        correlationId: hbReq.correlationId,
+        timestamp: FIXED_TS,
+        payload: { sequence: 1, lifecycleState: 'ready', uptimeMs: 1000 },
+      });
+      expect(lateHb.accepted).toBe(false);
+      if (!lateHb.accepted) expect(lateHb.anomaly).toBe('expired_correlation');
+
+      // 4. status_request expiration
+      const statusReq = session.createStatusRequest(true, {
+        timestamp: FIXED_TS,
+      });
+      currentMs += 400;
+      const lateStatus = session.handleIncoming({
+        protocolVersion: '1.0.0',
+        type: 'status_update',
+        messageId: 'late-status',
+        correlationId: statusReq.correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          lifecycleState: 'ready',
+          connectionEpoch: 1,
+          activeRequestId: null,
+          queueDepth: 0,
+          uptimeMs: 1000,
+          protocolState: makePhysicalVerifiedProtocolState(),
+        },
+      });
+      expect(lateStatus.accepted).toBe(false);
+      if (!lateStatus.accepted) {
+        expect(lateStatus.anomaly).toBe('expired_correlation');
+      }
+
+      // 5. disconnect expiration
+      const discReq = session.createDisconnectRequest('User disconnect', {
+        timestamp: FIXED_TS,
+      });
+      currentMs += 400;
+      const lateDisc = session.handleIncoming({
+        protocolVersion: '1.0.0',
+        type: 'disconnected',
+        messageId: 'late-disc',
+        correlationId: discReq.correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          connectionEpoch: 1,
+          reason: 'User disconnect',
+          expected: true,
+        },
+      });
+      expect(lateDisc.accepted).toBe(false);
+      if (!lateDisc.accepted) expect(lateDisc.anomaly).toBe('expired_correlation');
+
+      // 6. connect expiration transitions connecting -> error and rejects late connected
+      session.handleTransportDisconnect('Reset before connect timeout check');
+      const connReq = session.createConnectRequest({
+        timeoutMs: 250,
+        timestamp: FIXED_TS,
+      });
+      expect(session.getPhase()).toBe('connecting');
+      currentMs += 250;
+      expect(session.expirePendingOperations().map((e) => e.type)).toEqual([
+        'connect',
+      ]);
+      expect(session.getPhase()).toBe('error');
+      const lateConn = session.handleIncoming({
+        protocolVersion: '1.0.0',
+        type: 'connected',
+        messageId: 'late-conn',
+        correlationId: connReq.correlationId,
+        timestamp: FIXED_TS,
+        payload: {
+          connectionEpoch: 2,
+          transportChannel: 'web_serial',
+          lifecycleState: 'ready',
+          protocolState: makePhysicalVerifiedProtocolState(),
+        },
+      });
+      expect(lateConn.accepted).toBe(false);
+      if (!lateConn.accepted) expect(lateConn.anomaly).toBe('expired_correlation');
+      expect(session.getPendingControlOperations()).toHaveLength(0);
     });
   });
 });
