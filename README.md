@@ -77,8 +77,12 @@ The transport contract is designed to accommodate future Web Serial, Web Bluetoo
 
 ## What Is Simulated vs Physically Tested
 
-- **Simulated & unit-tested**: Transport lifecycle transitions, serialized FIFO request queueing, cancellation, timeouts, disconnect-while-pending, unexpected disconnect recovery, protocol identification probes (including unknown/unsupported states), safety command allowlist enforcement, raw-hex OBD-II decoders, IndexedDB persistence, and simulator scenarios.
-- **Not implemented or tested**: Any physical OBD-II adapter, ESP32/TWAI CAN transceiver, K-Line hardware, Web Serial/Web Bluetooth I/O, or real vehicle ECU communication.
+- **Simulated & unit-tested**: Transport lifecycle transitions, serialized FIFO request queueing, cancellation, timeouts, disconnect-while-pending, unexpected disconnect recovery, protocol identification probes (including unknown/unsupported states), safety command allowlist enforcement, ESP32 communication protocol v1.0.0 schemas/framing/session correlation contracts, raw-hex OBD-II decoders, IndexedDB persistence, and simulator scenarios.
+- **Not implemented or tested**: Any physical OBD-II adapter, ESP32 firmware, TWAI/CAN transceiver, K-Line hardware, Web Serial/WebSocket/Web Bluetooth I/O, or real vehicle ECU communication.
+
+## ESP32 Communication Protocol Specification (Milestone 3B.1)
+
+See [`docs/esp32-communication-protocol.md`](./docs/esp32-communication-protocol.md) for the complete versioned JSON protocol specification (`packages/adapter-interface/src/esp32/`), covering envelope structure, all 24 message types, semver handshake negotiation, Web Serial NDJSON & WebSocket framing rules, safety restrictions, and hardware capability vs physical protocol provenance.
 
 ## Prerequisites & Package Manager
 
