@@ -3,6 +3,7 @@ import type {
   AdapterLifecycleState,
   ProtocolIdentificationResult,
 } from '@kurumadiag/adapter-interface';
+import type { SessionAdapterKind } from '@kurumadiag/diagnostic-core';
 
 export function formatLifecycleLabel(
   state: AdapterLifecycleState,
@@ -55,13 +56,40 @@ export function formatTransportLabel(transport: AdapterInfo['transport']): strin
 export function formatAdapterKindLabel(kind: AdapterInfo['adapterKind']): string {
   switch (kind) {
     case 'simulated':
-      return 'Simulated Adapter';
+      return 'Simulated adapter';
     case 'physical':
-      return 'Physical Adapter';
+      return 'Physical adapter';
     case 'unknown':
     default:
-      return 'Unknown Adapter Type';
+      return 'Unknown adapter';
   }
+}
+
+export interface SessionAdapterKindInput {
+  adapterKind?: SessionAdapterKind;
+  isSimulated?: boolean;
+  adapterInfo?: {
+    adapterKind?: SessionAdapterKind;
+    isSimulated?: boolean;
+  };
+}
+
+export function resolveSessionAdapterKind(
+  session: SessionAdapterKindInput
+): SessionAdapterKind {
+  const candidate = session.adapterKind ?? session.adapterInfo?.adapterKind;
+  if (candidate === 'simulated' || candidate === 'physical' || candidate === 'unknown') {
+    return candidate;
+  }
+  if (session.isSimulated === true || session.adapterInfo?.isSimulated === true) {
+    return 'simulated';
+  }
+  // Never infer physical hardware merely from isSimulated === false
+  return 'unknown';
+}
+
+export function formatSessionAdapterKindLabel(session: SessionAdapterKindInput): string {
+  return formatAdapterKindLabel(resolveSessionAdapterKind(session));
 }
 
 export function formatProtocolStatusText(

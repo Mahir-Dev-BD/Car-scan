@@ -5,6 +5,7 @@ import {
   useDeleteSessionMutation,
   useDiagnosticSessions,
 } from '../hooks/useDiagnosticQueries';
+import { formatSessionAdapterKindLabel } from '../utils/adapterPresentation';
 import { formatTimestamp } from '../utils/formatters';
 
 type DtcFilter = 'ALL' | 'WITH_DTCS' | 'CLEAN';
@@ -148,7 +149,7 @@ export const HistoryPage: React.FC = () => {
                       </span>
                     </td>
                     <td className="px-5 py-3.5 text-slate-700 dark:text-slate-300">
-                      {s.isSimulated ? 'Simulated' : 'Physical'} · {s.scenarioLabel}
+                      {formatSessionAdapterKindLabel(s)} · {s.scenarioLabel}
                     </td>
                     <td className="px-5 py-3.5 font-mono tabular-nums">
                       {s.dtcs.length === 0 ? (

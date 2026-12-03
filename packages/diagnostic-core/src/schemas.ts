@@ -126,60 +126,92 @@ export const Mode09RawResponseRecordSchema = z.object({
   source: z.enum(['ecu_response', 'no_response']),
 });
 
-export const DiagnosticSessionSchema = z.object({
-  id: z.string().min(1),
-  vehicleId: z.string().min(1),
-  vehicleSnapshot: z.object({
-    id: z.string(),
-    manufacturer: z.string(),
-    model: z.string(),
-    generation: z.string(),
-    modelYear: z.number(),
-    standardVin: z.string().nullable(),
-    japaneseFrameNumber: z.string().nullable(),
-    chassisCode: z.string(),
-    ecuReportedIdentifier: z.string().nullable(),
-    market: z.string(),
-    engine: z.string(),
-    fuelType: z.string(),
-    transmission: z.string(),
-    isSimulatedExample: z.boolean(),
-  }),
-  adapterInfo: z.object({
-    id: z.string(),
-    name: z.string(),
-    adapterKind: z.enum(['simulated', 'physical', 'unknown']).optional(),
-    transport: z.string(),
-    protocol: z.string(),
-    protocolIdentificationStatus: z
-      .enum(['identified', 'unknown', 'unsupported', 'failed'])
-      .optional(),
-    isSimulated: z.boolean(),
-  }),
-  isSimulated: z.boolean(),
-  scenarioLabel: z.string(),
-  startedAt: z.string(),
-  completedAt: z.string(),
-  status: z.enum(['completed', 'partial_errors', 'aborted']),
-  vehicleInfo: z
-    .object({
+export const SessionAdapterKindSchema = z.enum(['simulated', 'physical', 'unknown']);
+
+export const DiagnosticSessionSchema = z
+  .object({
+    id: z.string().min(1),
+    vehicleId: z.string().min(1),
+    vehicleSnapshot: z.object({
+      id: z.string(),
+      manufacturer: z.string(),
+      model: z.string(),
+      generation: z.string(),
+      modelYear: z.number(),
       standardVin: z.string().nullable(),
+      japaneseFrameNumber: z.string().nullable(),
+      chassisCode: z.string(),
       ecuReportedIdentifier: z.string().nullable(),
-      identifierStatus: Mode09IdentifierStatusSchema,
-      identifierValidationError: z.string().optional(),
-      calibrationId: z.string().nullable(),
-      calibrationIds: z.array(z.string()).optional(),
-      calibrationIdStatus: CalibrationIdStatusSchema.optional(),
-      calibrationIdNote: z.string().optional(),
-      ecuName: z.string().nullable(),
-      rawResponses: z.array(z.string()),
-      rawResponseDetails: z.array(Mode09RawResponseRecordSchema).optional(),
-    })
-    .nullable(),
-  pidReadings: z.array(DecodedPidReadingSchema),
-  telemetrySeries: z.array(TelemetrySamplePointSchema),
-  dtcs: z.array(DtcRecordSchema),
-  freezeFrames: z.array(FreezeFrameSnapshotSchema),
-  rawExchanges: z.array(RawDiagnosticExchangeSchema),
-  notes: z.string(),
-});
+      market: z.string(),
+      engine: z.string(),
+      fuelType: z.string(),
+      transmission: z.string(),
+      isSimulatedExample: z.boolean(),
+    }),
+    adapterInfo: z.object({
+      id: z.string(),
+      name: z.string(),
+      adapterKind: SessionAdapterKindSchema,
+      transport: z.string(),
+      protocol: z.string(),
+      protocolIdentificationStatus: z
+        .enum(['identified', 'unknown', 'unsupported', 'failed'])
+        .optional(),
+      isSimulated: z.boolean(),
+    }),
+    adapterKind: SessionAdapterKindSchema.optional(),
+    isSimulated: z.boolean(),
+    scenarioLabel: z.string(),
+    startedAt: z.string(),
+    completedAt: z.string(),
+    status: z.enum(['completed', 'partial_errors', 'aborted']),
+    vehicleInfo: z
+      .object({
+        standardVin: z.string().nullable(),
+        ecuReportedIdentifier: z.string().nullable(),
+        identifierStatus: Mode09IdentifierStatusSchema,
+        identifierValidationError: z.string().optional(),
+        calibrationId: z.string().nullable(),
+        calibrationIds: z.array(z.string()).optional(),
+        calibrationIdStatus: CalibrationIdStatusSchema.optional(),
+        calibrationIdNote: z.string().optional(),
+        ecuName: z.string().nullable(),
+        rawResponses: z.array(z.string()),
+        rawResponseDetails: z.array(Mode09RawResponseRecordSchema).optional(),
+      })
+      .nullable(),
+    pidReadings: z.array(DecodedPidReadingSchema),
+    telemetrySeries: z.array(TelemetrySamplePointSchema),
+    dtcs: z.array(DtcRecordSchema),
+    freezeFrames: z.array(FreezeFrameSnapshotSchema),
+    rawExchanges: z.array(RawDiagnosticExchangeSchema),
+    notes: z.string(),
+  })
+  .superRefine((session, ctx) => {
+    const infoKind = session.adapterInfo.adapterKind;
+    if (session.adapterKind !== undefined && session.adapterKind !== infoKind) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['adapterKind'],
+        message: `Session adapterKind '${session.adapterKind}' must match adapterInfo.adapterKind '${infoKind}'.`,
+      });
+    }
+    if ((infoKind === 'simulated') !== session.isSimulated) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['isSimulated'],
+        message: `Session isSimulated (${String(session.isSimulated)}) conflicts with adapterKind '${infoKind}'.`,
+      });
+    }
+    if ((infoKind === 'simulated') !== session.adapterInfo.isSimulated) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['adapterInfo', 'isSimulated'],
+        message: `adapterInfo.isSimulated (${String(session.adapterInfo.isSimulated)}) conflicts with adapterKind '${infoKind}'.`,
+      });
+    }
+  })
+  .transform((session) => ({
+    ...session,
+    adapterKind: session.adapterKind ?? session.adapterInfo.adapterKind,
+  }));

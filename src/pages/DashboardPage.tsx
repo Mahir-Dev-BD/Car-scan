@@ -18,6 +18,7 @@ import {
   formatAdapterKindLabel,
   formatLifecycleLabel,
   formatProtocolStatusText,
+  formatSessionAdapterKindLabel,
   formatTransportLabel,
 } from '../utils/adapterPresentation';
 import { formatTimestamp } from '../utils/formatters';
@@ -271,7 +272,7 @@ export const DashboardPage: React.FC = () => {
                   {lastSession.vehicleSnapshot.model}
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-                  {lastSession.isSimulated ? 'Simulated' : 'Physical'} · {lastSession.scenarioLabel}
+                  {formatSessionAdapterKindLabel(lastSession)} · {lastSession.scenarioLabel}
                 </p>
                 <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-100 pt-3 text-xs dark:border-slate-800">
                   <div>

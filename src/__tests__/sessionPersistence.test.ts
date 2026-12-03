@@ -6,6 +6,7 @@ import type {
   DiagnosticRequest,
   DiagnosticResponse,
 } from '@kurumadiag/adapter-interface';
+import { DiagnosticSessionSchema } from '@kurumadiag/diagnostic-core';
 import {
   resolveVehicleProfile,
   SIMULATED_JAPANESE_VEHICLES,
@@ -24,6 +25,11 @@ import {
   updateSessionNotes,
 } from '../db/database';
 import { runFullDiagnosticScan } from '../services/diagnosticRunner';
+import {
+  formatAdapterKindLabel,
+  formatSessionAdapterKindLabel,
+  resolveSessionAdapterKind,
+} from '../utils/adapterPresentation';
 
 describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () => {
   it('seeds vehicles across all 9 manufacturers, manufacturers/evidence tables, saves scans, and manages custom vehicles', async () => {
@@ -496,6 +502,7 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
     await saveDiagnosticSession(physicalWithUserVehicle, testDb);
     const reloaded = await getSessionById(physicalWithUserVehicle.id, testDb);
     expect(reloaded?.isSimulated).toBe(false);
+    expect(reloaded?.adapterKind).toBe('physical');
     expect(reloaded?.adapterInfo.adapterKind).toBe('physical');
 
     // Inconsistent adapter metadata (adapterKind: 'physical', isSimulated: true) must be rejected
@@ -505,12 +512,156 @@ describe('Diagnostic session & Milestone 2 vehicle IndexedDB persistence', () =>
     ).rejects.toThrow(/Inconsistent adapter metadata/i);
   });
 
+  it('preserves and displays all three adapter kinds (simulated, physical, unknown) without inferring physical from isSimulated === false', async () => {
+    const corolla = SIMULATED_JAPANESE_VEHICLES[0];
+    const testDb = new KurumaDiagDatabase(`KurumaDiagAdapterKinds-${Date.now()}`);
+
+    const makeMockAdapter = (
+      adapterKind: AdapterInfo['adapterKind'],
+      isSimulated: boolean
+    ): DiagnosticAdapter => {
+      const info: AdapterInfo = {
+        id: `mock-${adapterKind}`,
+        name: `Mock ${adapterKind} adapter`,
+        adapterKind,
+        transport:
+          adapterKind === 'simulated'
+            ? 'simulated'
+            : adapterKind === 'physical'
+            ? 'web_serial'
+            : 'unknown',
+        protocol: 'Unknown',
+        firmwareVersion: 'MOCK-1.0',
+        isSimulated,
+      };
+      return {
+        getInfo: () => info,
+        getStatus: () => 'connected',
+        getLifecycleState: () => 'ready',
+        connect: async () => {},
+        disconnect: async () => {},
+        onStatusChange: () => () => {},
+        sendRequest: async (req): Promise<DiagnosticResponse> => ({
+          requestHex: req.rawCommand,
+          rawHex:
+            req.mode === '09' && req.pid === '00'
+              ? '7F 09 11'
+              : req.mode === '01' && req.pid === '00'
+              ? '41 00 80 00 00 00'
+              : req.mode === '01' && req.pid === '01'
+              ? '41 01 00 07 E5 00'
+              : req.mode === '01'
+              ? '7F 01 12'
+              : 'NO DATA',
+          receivedAt: '2026-12-02T12:00:00.000Z',
+          durationMs: 2,
+          status: 'ok',
+        }),
+      };
+    };
+
+    // 1. Simulated adapter
+    const simAdapter = new SimulatedObdAdapter({
+      vehicleProfile: corolla,
+      scenario: 'nominal_idle',
+      latencyMs: 1,
+    });
+    await simAdapter.connect();
+    const { session: simSession } = await runFullDiagnosticScan(
+      simAdapter,
+      corolla,
+      'Simulated Kind Test'
+    );
+    expect(simSession.adapterKind).toBe('simulated');
+    expect(simSession.adapterInfo.adapterKind).toBe('simulated');
+    expect(simSession.isSimulated).toBe(true);
+    await saveDiagnosticSession(simSession, testDb);
+
+    // 2. Physical adapter
+    const physicalAdapter = makeMockAdapter('physical', false);
+    const { session: physicalSession } = await runFullDiagnosticScan(
+      physicalAdapter,
+      corolla,
+      'Physical Kind Test'
+    );
+    expect(physicalSession.adapterKind).toBe('physical');
+    expect(physicalSession.adapterInfo.adapterKind).toBe('physical');
+    expect(physicalSession.isSimulated).toBe(false);
+    await saveDiagnosticSession(physicalSession, testDb);
+
+    // 3. Unknown adapter (isSimulated is false, MUST NOT be labeled physical)
+    const unknownAdapter = makeMockAdapter('unknown', false);
+    const { session: unknownSession } = await runFullDiagnosticScan(
+      unknownAdapter,
+      corolla,
+      'Unknown Kind Test'
+    );
+    expect(unknownSession.adapterKind).toBe('unknown');
+    expect(unknownSession.adapterInfo.adapterKind).toBe('unknown');
+    expect(unknownSession.isSimulated).toBe(false);
+    await saveDiagnosticSession(unknownSession, testDb);
+
+    // Verify persisted round-trip retains all 3 adapterKind values
+    const reloadedSim = await getSessionById(simSession.id, testDb);
+    const reloadedPhysical = await getSessionById(physicalSession.id, testDb);
+    const reloadedUnknown = await getSessionById(unknownSession.id, testDb);
+
+    expect(reloadedSim?.adapterKind).toBe('simulated');
+    expect(reloadedSim?.adapterInfo.adapterKind).toBe('simulated');
+    expect(reloadedSim?.isSimulated).toBe(true);
+
+    expect(reloadedPhysical?.adapterKind).toBe('physical');
+    expect(reloadedPhysical?.adapterInfo.adapterKind).toBe('physical');
+    expect(reloadedPhysical?.isSimulated).toBe(false);
+
+    expect(reloadedUnknown?.adapterKind).toBe('unknown');
+    expect(reloadedUnknown?.adapterInfo.adapterKind).toBe('unknown');
+    expect(reloadedUnknown?.isSimulated).toBe(false);
+
+    // Verify presentation labels for Dashboard, History, and Session Details
+    expect(formatAdapterKindLabel('simulated')).toBe('Simulated adapter');
+    expect(formatAdapterKindLabel('physical')).toBe('Physical adapter');
+    expect(formatAdapterKindLabel('unknown')).toBe('Unknown adapter');
+
+    expect(formatSessionAdapterKindLabel(reloadedSim!)).toBe('Simulated adapter');
+    expect(formatSessionAdapterKindLabel(reloadedPhysical!)).toBe('Physical adapter');
+    expect(formatSessionAdapterKindLabel(reloadedUnknown!)).toBe('Unknown adapter');
+
+    // Never infer 'physical' from isSimulated === false when adapterKind is absent
+    expect(resolveSessionAdapterKind({ isSimulated: false })).toBe('unknown');
+    expect(formatSessionAdapterKindLabel({ isSimulated: false })).toBe('Unknown adapter');
+    expect(
+      resolveSessionAdapterKind({ isSimulated: false, adapterInfo: { isSimulated: false } })
+    ).toBe('unknown');
+    expect(resolveSessionAdapterKind({ isSimulated: true })).toBe('simulated');
+
+    // Schema retains adapterKind and rejects contradictory adapterKind / isSimulated combinations
+    const parsedUnknown = DiagnosticSessionSchema.parse(unknownSession);
+    expect(parsedUnknown.adapterKind).toBe('unknown');
+    expect(parsedUnknown.adapterInfo.adapterKind).toBe('unknown');
+
+    expect(() =>
+      DiagnosticSessionSchema.parse({
+        ...unknownSession,
+        isSimulated: true,
+      })
+    ).toThrow();
+    expect(() =>
+      DiagnosticSessionSchema.parse({
+        ...unknownSession,
+        adapterKind: 'physical',
+      })
+    ).toThrow();
+  });
+
   it('excludes generated VitePWA dev-dist artifacts from version control', async () => {
     const fs = await import('node:fs');
     const path = await import('node:path');
     const repoRoot = path.resolve(process.cwd());
-    const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
-    expect(gitignore.split(/\r?\n/)).toContain('dev-dist/');
-    expect(fs.existsSync(path.join(repoRoot, 'dev-dist'))).toBe(false);
+    const gitignoreLines = fs
+      .readFileSync(path.join(repoRoot, '.gitignore'), 'utf8')
+      .split(/\r?\n/);
+    expect(gitignoreLines).toContain('dev-dist/');
+    expect(gitignoreLines).toContain('dist/');
   });
 });

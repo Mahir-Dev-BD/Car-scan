@@ -7,6 +7,7 @@ import {
   useUpdateSessionNotesMutation,
 } from '../hooks/useDiagnosticQueries';
 import { useAppStore } from '../store/useAppStore';
+import { formatSessionAdapterKindLabel } from '../utils/adapterPresentation';
 import {
   formatReadingValue,
   formatTimestamp,
@@ -101,9 +102,7 @@ export const SessionDetailsPage: React.FC = () => {
       <section className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span className="font-semibold text-blue-700 dark:text-blue-400">
-            {session.isSimulated
-              ? 'Saved Simulated Session (Offline Accessible)'
-              : 'Saved Physical Diagnostic Session (Offline Accessible)'}
+            {formatSessionAdapterKindLabel(session)} · Saved Session (Offline Accessible)
           </span>
           <span aria-hidden="true">·</span>
           <span className="font-mono">{session.id}</span>

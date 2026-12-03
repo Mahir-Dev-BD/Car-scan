@@ -5,6 +5,7 @@ import {
   decodePidResponse,
   DiagnosticSessionSchema,
   type DiagnosticSession,
+  type SessionAdapterKind,
   parseDtcResponse,
   parseFreezeFrameEntries,
 } from '@kurumadiag/diagnostic-core';
@@ -125,6 +126,38 @@ export class KurumaDiagDatabase extends Dexie {
         await tx.table('manufacturers').bulkPut(MANUFACTURERS);
         await tx.table('compatibilityEvidence').bulkPut(COMPATIBILITY_EVIDENCE);
       });
+
+    this.version(6)
+      .stores({
+        vehicles:
+          'identity.id, identity.manufacturer, identity.market, identity.variantId, capabilities.compatibilityStatus',
+        manufacturers: 'id, name',
+        compatibilityEvidence: 'id, sourceType, verificationStatus',
+        sessions: 'id, vehicleId, startedAt, completedAt, status',
+        settings: 'id',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('sessions')
+          .toCollection()
+          .modify((session: Record<string, unknown>) => {
+            const info = session.adapterInfo as Record<string, unknown> | undefined;
+            const rawKind =
+              (typeof session.adapterKind === 'string' ? session.adapterKind : undefined) ??
+              (info && typeof info.adapterKind === 'string' ? info.adapterKind : undefined);
+            const resolvedKind: SessionAdapterKind =
+              rawKind === 'simulated' || rawKind === 'physical' || rawKind === 'unknown'
+                ? rawKind
+                : session.isSimulated === true || info?.isSimulated === true
+                ? 'simulated'
+                : 'unknown';
+
+            session.adapterKind = resolvedKind;
+            if (info) {
+              info.adapterKind = resolvedKind;
+            }
+          });
+      });
   }
 }
 
@@ -188,10 +221,12 @@ function createSeededSessions(): DiagnosticSession[] {
     adapterInfo: {
       id: 'sim-elm327-iso15765',
       name: 'KurumaDiag Simulated OBD-II Interface',
+      adapterKind: 'simulated',
       transport: 'simulated',
       protocol: corolla.capabilities.supportedProtocols[0],
       isSimulated: true,
     },
+    adapterKind: 'simulated',
     isSimulated: true,
     scenarioLabel: 'Misfire & Lean Trim Fault (P0301 / P0171)',
     startedAt: t1,
@@ -347,10 +382,12 @@ function createSeededSessions(): DiagnosticSession[] {
     adapterInfo: {
       id: 'sim-elm327-iso15765',
       name: 'KurumaDiag Simulated OBD-II Interface',
+      adapterKind: 'simulated',
       transport: 'simulated',
       protocol: swift.capabilities.supportedProtocols[0],
       isSimulated: true,
     },
+    adapterKind: 'simulated',
     isSimulated: true,
     scenarioLabel: 'Thermostat & Catalyst Fault (P0128 / P0420)',
     startedAt: t2,
@@ -495,6 +532,32 @@ export async function deleteVehicleProfile(
   await targetDb.vehicles.delete(id);
 }
 
+function normalizePersistedSession(session: DiagnosticSession): DiagnosticSession {
+  const rawKind = session.adapterKind ?? session.adapterInfo?.adapterKind;
+  const resolvedKind: SessionAdapterKind =
+    rawKind === 'simulated' || rawKind === 'physical' || rawKind === 'unknown'
+      ? rawKind
+      : session.isSimulated === true || session.adapterInfo?.isSimulated === true
+      ? 'simulated'
+      : 'unknown';
+
+  if (
+    session.adapterKind === resolvedKind &&
+    session.adapterInfo?.adapterKind === resolvedKind
+  ) {
+    return session;
+  }
+
+  return {
+    ...session,
+    adapterKind: resolvedKind,
+    adapterInfo: {
+      ...session.adapterInfo,
+      adapterKind: resolvedKind,
+    },
+  };
+}
+
 export async function saveDiagnosticSession(
   session: DiagnosticSession,
   targetDb: KurumaDiagDatabase = db
@@ -508,7 +571,8 @@ export async function getAllSessions(
   targetDb: KurumaDiagDatabase = db
 ): Promise<DiagnosticSession[]> {
   await ensureDatabaseSeeded(targetDb);
-  return targetDb.sessions.orderBy('startedAt').reverse().toArray();
+  const rows = await targetDb.sessions.orderBy('startedAt').reverse().toArray();
+  return rows.map(normalizePersistedSession);
 }
 
 export async function getSessionById(
@@ -516,7 +580,8 @@ export async function getSessionById(
   targetDb: KurumaDiagDatabase = db
 ): Promise<DiagnosticSession | undefined> {
   await ensureDatabaseSeeded(targetDb);
-  return targetDb.sessions.get(id);
+  const row = await targetDb.sessions.get(id);
+  return row ? normalizePersistedSession(row) : undefined;
 }
 
 export async function updateSessionNotes(

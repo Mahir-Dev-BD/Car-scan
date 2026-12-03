@@ -72,15 +72,16 @@ export async function runFullDiagnosticScan(
   const startedAt = new Date().toISOString();
   const rawExchanges: RawDiagnosticExchange[] = [];
   const adapterInfo = adapter.getInfo();
-  if ((adapterInfo.adapterKind === 'simulated') !== adapterInfo.isSimulated) {
+  const adapterKind = adapterInfo.adapterKind ?? 'unknown';
+  if ((adapterKind === 'simulated') !== adapterInfo.isSimulated) {
     throw new AdapterError(
       'TRANSPORT_ERROR',
-      `Inconsistent adapter metadata: adapterKind='${adapterInfo.adapterKind}' conflicts with isSimulated=${String(adapterInfo.isSimulated)}.`,
+      `Inconsistent adapter metadata: adapterKind='${adapterKind}' conflicts with isSimulated=${String(adapterInfo.isSimulated)}.`,
       { category: 'validation', recoverable: false }
     );
   }
   const isSimulatedSession =
-    adapterInfo.adapterKind === 'simulated' && adapterInfo.isSimulated === true;
+    adapterKind === 'simulated' && adapterInfo.isSimulated === true;
   const protocolIdentification = adapter.getProtocolIdentification?.();
   let hasErrors = false;
 
@@ -656,12 +657,13 @@ export async function runFullDiagnosticScan(
     adapterInfo: {
       id: adapterInfo.id,
       name: adapterInfo.name,
-      adapterKind: adapterInfo.adapterKind,
+      adapterKind,
       transport: adapterInfo.transport,
       protocol: negotiatedProtocolLabel,
       protocolIdentificationStatus: protocolIdentification?.status,
       isSimulated: isSimulatedSession,
     },
+    adapterKind,
     isSimulated: isSimulatedSession,
     scenarioLabel,
     startedAt,

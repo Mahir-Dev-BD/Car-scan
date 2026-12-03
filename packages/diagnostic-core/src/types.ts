@@ -182,10 +182,12 @@ export interface SessionVehicleSnapshot {
   isSimulatedExample: boolean;
 }
 
+export type SessionAdapterKind = 'simulated' | 'physical' | 'unknown';
+
 export interface SessionAdapterInfo {
   id: string;
   name: string;
-  adapterKind?: 'simulated' | 'physical' | 'unknown';
+  adapterKind: SessionAdapterKind;
   transport: string;
   protocol: string;
   protocolIdentificationStatus?: 'identified' | 'unknown' | 'unsupported' | 'failed';
@@ -197,6 +199,7 @@ export interface DiagnosticSession {
   vehicleId: string;
   vehicleSnapshot: SessionVehicleSnapshot;
   adapterInfo: SessionAdapterInfo;
+  adapterKind: SessionAdapterKind;
   isSimulated: boolean;
   scenarioLabel: string;
   startedAt: string;
