@@ -25,7 +25,7 @@ import {
   useGarageVehicles,
   useSaveSessionMutation,
 } from '../hooks/useDiagnosticQueries';
-import { useAppStore } from '../store/useAppStore';
+import { DEV_ADAPTER_OPTIONS, useAppStore, type DevAdapterType } from '../store/useAppStore';
 import {
   formatAdapterKindLabel,
   formatLifecycleLabel,
@@ -45,7 +45,9 @@ export const DiagnosticsPage: React.FC = () => {
   const selectedVehicleId = useAppStore((s) => s.selectedVehicleId);
   const scenario = useAppStore((s) => s.scenario);
   const faultInjection = useAppStore((s) => s.faultInjection);
+  const adapterType = useAppStore((s) => s.adapterType);
   const lifecycleState = useAppStore((s) => s.lifecycleState);
+  const detailedConnectionStage = useAppStore((s) => s.detailedConnectionStage);
   const adapterInfo = useAppStore((s) => s.adapterInfo);
   const protocolIdentification = useAppStore((s) => s.protocolIdentification);
   const connectionError = useAppStore((s) => s.connectionError);
@@ -61,6 +63,7 @@ export const DiagnosticsPage: React.FC = () => {
   const theme = useAppStore((s) => s.theme);
   const unitSystem = useAppStore((s) => s.unitSystem);
 
+  const selectAdapterType = useAppStore((s) => s.selectAdapterType);
   const setScenario = useAppStore((s) => s.setScenario);
   const updateFaultInjection = useAppStore((s) => s.updateFaultInjection);
   const connectAdapter = useAppStore((s) => s.connectAdapter);
@@ -110,7 +113,13 @@ export const DiagnosticsPage: React.FC = () => {
               <span aria-hidden="true">·</span>
               <span>{formatTransportLabel(adapterInfo.transport)}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono">{formatLifecycleLabel(lifecycleState, adapterInfo.adapterKind)}</span>
+              <span className="font-mono">
+                {formatLifecycleLabel(
+                  lifecycleState,
+                  adapterInfo.adapterKind,
+                  detailedConnectionStage
+                )}
+              </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono">{formatProtocolStatusText(protocolIdentification)}</span>
             </div>
@@ -134,6 +143,24 @@ export const DiagnosticsPage: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              aria-label="Development adapter profile"
+              value={adapterType}
+              disabled={
+                isScanning ||
+                lifecycleState === 'connecting' ||
+                lifecycleState === 'disconnecting'
+              }
+              onChange={(e) => void selectAdapterType(e.target.value as DevAdapterType)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              {DEV_ADAPTER_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
             {lifecycleState === 'ready' ||
             lifecycleState === 'connected' ||
             lifecycleState === 'initializing' ? (
@@ -156,7 +183,11 @@ export const DiagnosticsPage: React.FC = () => {
               >
                 <Plug className="h-3.5 w-3.5" aria-hidden="true" />
                 {lifecycleState === 'connecting'
-                  ? 'Connecting...'
+                  ? detailedConnectionStage === 'handshaking'
+                    ? 'Handshaking...'
+                    : detailedConnectionStage === 'discovering_capabilities'
+                    ? 'Discovering capabilities...'
+                    : 'Connecting...'
                   : lifecycleState === 'disconnecting'
                   ? 'Disconnecting...'
                   : 'Connect Simulator'}

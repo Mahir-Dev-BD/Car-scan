@@ -1,8 +1,9 @@
 # KurumaDiag — ESP32 Communication Protocol Specification (v1.0.0)
 
-> **Milestone 3B.1 Status & Scope Notice**
-> - **No ESP32 firmware, CAN/K-Line physical drivers, Web Serial browser transport, WebSocket browser transport, or physical vehicle tests have been implemented or executed.**
-> - This document specifies the versioned, hardware-independent JSON communication contract implemented in `@kurumadiag/adapter-interface` (`packages/adapter-interface/src/esp32/`).
+> **Milestone 3B.1 & 3B.2 Status & Scope Notice**
+> - **No physical ESP32 firmware, CAN/K-Line physical drivers, Web Serial hardware I/O, WebSocket network I/O, or physical vehicle tests have been implemented or executed.**
+> - `packages/adapter-interface/src/esp32/` defines the versioned, hardware-independent JSON communication contract (`v1.0.0`).
+> - `packages/simulator/src/MockEsp32Transport.ts` and `MockEsp32Adapter.ts` implement a **software-only** Mock ESP32 Transport that exercises this JSON protocol contract in memory for development and automated testing.
 
 ---
 
@@ -429,5 +430,28 @@ When ESP32 firmware is implemented in a future milestone, it must:
 
 ## 12. Compatibility & Testing Status
 
-- **Tested in Milestone 3B.1**: Schema validation for all 24 message types, semver handshake negotiation (`supported` and `unsupported`), correlation tracking (duplicate/out-of-order/unknown detection), cancellation, timeout, disconnect/reconnect recovery, Web Serial partial/multi-message/oversized framing, WebSocket framing, Mode `04` physical rejection, raw/UDS/address safety blocking, capability vs physical provenance checks, and negative ECU response vs transport failure separation.
-- **Not Implemented or Tested**: Physical ESP32 firmware, TWAI/CAN transceiver I/O, K-Line hardware I/O, Web Serial browser transport, WebSocket browser transport, or live vehicle testing.
+- **Tested in Milestone 3B.1 & 3B.2**:
+  - Schema validation for all 24 message types, semver handshake negotiation (`supported` and `unsupported`), strict handshake correlation, correlation tracking (duplicate/out-of-order/unknown/expired detection), cancellation, timeout, disconnect/reconnect recovery, Web Serial NDJSON & WebSocket framing (including strict UTF-8 rejection and recovery), Mode `04` physical rejection, raw/UDS/address safety blocking, capability vs physical provenance checks, negative ECU response vs transport failure separation.
+  - Full `MockEsp32Transport` + `MockEsp32Adapter` (`TransportBackedAdapter`) end-to-end protocol exercise, expiration scheduler lifecycle and cleanup, deterministic failure scenarios, and `diagnosticRunner` + IndexedDB session persistence (`adapterKind: 'simulated'`).
+- **Not Implemented or Tested**: Physical ESP32 firmware, TWAI/CAN transceiver I/O, K-Line hardware I/O, browser Web Serial hardware drivers, browser WebSocket Wi-Fi drivers, or live vehicle ECU testing.
+
+---
+
+## 13. Mock ESP32 Transport (Milestone 3B.2 — Software-Only)
+
+`MockEsp32Transport` and `MockEsp32Adapter` (`packages/simulator/src/MockEsp32Transport.ts` and `MockEsp32Adapter.ts`) provide a software-only mock adapter bridge that integrates with `DiagnosticTransport` and `TransportBackedAdapter`.
+
+### 13.1 How It Works
+
+1. **Full Protocol Enforcement (No Bypass)**:
+   - Every host message (`hello`, `get_adapter_info`, `get_capabilities`, `connect`, `status_request`, `heartbeat`, `diagnostic_request`, `diagnostic_cancel`, `disconnect`) is created via `Esp32ProtocolSession`, serialized via `encodeSerialJsonFrame` (or `encodeWebSocketJsonFrame`), decoded by a `SerialJsonFrameDecoder` (or `decodeWebSocketJsonFrame`), and validated by `parseEsp32Envelope` + `validateIncomingEsp32DiagnosticRequest`.
+   - Raw SAE J1979 OBD-II hex generation (`01`, `02`, `03`, `07`, `09`, `0A`, and simulated-only `04`) is delegated inside the simulated ESP32 peer to `SimulatedTransport` and wrapped back into `diagnostic_response` envelopes.
+   - `MockEsp32Transport` runs a single active expiration scheduler (`expirationCheckIntervalMs`, calling `Esp32ProtocolSession.expirePendingOperations()`) while active, and cleans up all timers, listeners, and pending promises on `disconnect()` and `dispose()`.
+2. **Simulated Identity & Provenance**:
+   - Always reports `adapterKind: 'simulated'`, `isSimulated: true`, `electricalProtectionDeclared: false`, `protocolSource: 'simulated_mock'`, and `verificationStatus: 'simulated'` (or `'unverified'` when protocol unknown).
+   - Never sets `isPhysicalProtocolVerified` or `isEsp32ProtocolPhysicallyVerified` to `true`, and never claims physical ESP32 or vehicle compatibility.
+3. **Selecting in UI & Tests**:
+   - **UI**: Use the **Development Adapter (Simulated)** selector in the Dashboard or Diagnostics page to switch between `Simulated ELM327 Adapter` and `Mock ESP32 Bridge Adapter (Simulated)`. Connection progress surfaces `Connecting...`, `Handshaking...`, `Discovering capabilities...`, `Ready`, `Disconnecting...`, and `Error`.
+   - **Tests**: Instantiate `new MockEsp32Transport({ vehicleProfile, ... })` or `new MockEsp32Adapter({ vehicleProfile, ... })` and trigger failure scenarios via `setFailureScenario(...)` (`connection_failure`, `handshake_timeout`, `unsupported_protocol_version`, `malformed_json`, `invalid_protocol_envelope`, `invalid_utf8`, `adapter_info_failure`, `capability_discovery_failure`, `diagnostic_timeout`, `delayed_response`, `late_response`, `unexpected_disconnect`).
+
+> **Boundary Reminder**: Passing `MockEsp32Transport` tests verifies KurumaDiag's host-side JSON protocol engine, framing recovery, queue serialization, and safety rules in software—it does **not** establish real ESP32 firmware, transceiver hardware, or vehicle compatibility.

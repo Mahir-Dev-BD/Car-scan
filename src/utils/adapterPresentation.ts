@@ -5,9 +5,12 @@ import type {
 } from '@kurumadiag/adapter-interface';
 import type { SessionAdapterKind } from '@kurumadiag/diagnostic-core';
 
+import type { MockEsp32ConnectionStage } from '@kurumadiag/simulator';
+
 export function formatLifecycleLabel(
   state: AdapterLifecycleState,
-  adapterKind: AdapterInfo['adapterKind']
+  adapterKind: AdapterInfo['adapterKind'],
+  detailedStage?: MockEsp32ConnectionStage | AdapterLifecycleState
 ): string {
   const kindTag =
     adapterKind === 'simulated'
@@ -15,6 +18,13 @@ export function formatLifecycleLabel(
       : adapterKind === 'physical'
       ? 'Physical'
       : 'Unknown Adapter';
+
+  if (state === 'connecting' && detailedStage === 'handshaking') {
+    return `${kindTag} · Handshaking...`;
+  }
+  if (state === 'connecting' && detailedStage === 'discovering_capabilities') {
+    return `${kindTag} · Discovering capabilities...`;
+  }
 
   switch (state) {
     case 'disconnected':

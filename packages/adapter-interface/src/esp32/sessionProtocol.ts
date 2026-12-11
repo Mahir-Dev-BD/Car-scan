@@ -889,6 +889,57 @@ export class Esp32ProtocolSession {
     return { abortedRequestId, error };
   }
 
+  /**
+   * Clears an in-flight diagnostic or pending control correlation when the framing/parse
+   * layer rejects a malformed frame before `handleIncoming()` can dispatch it.
+   */
+  public handleFramingOrParseError(
+    error: Esp32ProtocolError,
+    correlationId?: string
+  ): void {
+    this.lastError = error;
+
+    if (correlationId && this.pendingControl.has(correlationId)) {
+      const pending = this.pendingControl.get(correlationId);
+      this.pendingControl.delete(correlationId);
+      this.recordCompletedControl(correlationId);
+      if (pending?.type === 'hello') {
+        this.pendingHandshake = null;
+        this.negotiatedProtocolVersion = null;
+        if (this.phase === 'negotiating') {
+          this.phase = 'handshake_failed';
+        }
+      }
+      return;
+    }
+
+    if (
+      this.activeDiagnostic &&
+      (!correlationId ||
+        this.activeDiagnostic.correlationId === correlationId)
+    ) {
+      this.recordCompletedDiagnostic(this.activeDiagnostic.correlationId);
+      this.activeDiagnostic = null;
+      return;
+    }
+
+    if (!correlationId && this.pendingControl.size === 1) {
+      const onlyKey = this.pendingControl.keys().next().value as string | undefined;
+      if (onlyKey) {
+        const pending = this.pendingControl.get(onlyKey);
+        this.pendingControl.delete(onlyKey);
+        this.recordCompletedControl(onlyKey);
+        if (pending?.type === 'hello') {
+          this.pendingHandshake = null;
+          this.negotiatedProtocolVersion = null;
+          if (this.phase === 'negotiating') {
+            this.phase = 'handshake_failed';
+          }
+        }
+      }
+    }
+  }
+
   private failHandshake(
     correlationId: string,
     code: 'UNSUPPORTED_PROTOCOL_VERSION' | 'HANDSHAKE_FAILED',

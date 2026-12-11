@@ -19,9 +19,11 @@ import {
   type VehicleProfile,
 } from '@kurumadiag/vehicle-data';
 import {
+  MockEsp32Adapter,
   SIMULATION_SCENARIOS,
   SimulatedObdAdapter,
   type FaultInjectionConfig,
+  type MockEsp32ConnectionStage,
   type SimulationScenarioId,
 } from '@kurumadiag/simulator';
 import { db, DEFAULT_SETTINGS, ensureDatabaseSeeded } from '../db/database';
@@ -29,6 +31,28 @@ import {
   pollSingleSensorPid,
   runFullDiagnosticScan,
 } from '../services/diagnosticRunner';
+
+export type DevAdapterType = 'simulated_elm327' | 'mock_esp32';
+
+export interface DevAdapterOption {
+  id: DevAdapterType;
+  label: string;
+  description: string;
+}
+
+export const DEV_ADAPTER_OPTIONS: DevAdapterOption[] = [
+  {
+    id: 'simulated_elm327',
+    label: 'Simulated ELM327 Adapter',
+    description: 'Direct in-memory OBD-II simulator (software only).',
+  },
+  {
+    id: 'mock_esp32',
+    label: 'Mock ESP32 Bridge Adapter (Simulated)',
+    description:
+      'Software-only Mock ESP32 transport exercising the versioned JSON protocol (no real hardware).',
+  },
+];
 
 export interface AppState {
   initialized: boolean;
@@ -38,6 +62,8 @@ export interface AppState {
   selectedVehicleId: string;
   scenario: SimulationScenarioId;
   faultInjection: FaultInjectionConfig;
+  adapterType: DevAdapterType;
+  detailedConnectionStage: MockEsp32ConnectionStage | AdapterLifecycleState;
   connectionState: AdapterConnectionState;
   lifecycleState: AdapterLifecycleState;
   adapterInfo: AdapterInfo;
@@ -57,6 +83,7 @@ export interface AppState {
   setTheme: (theme: 'light' | 'dark') => void;
   setUnitSystem: (unitSystem: 'metric' | 'imperial') => void;
   setPollingIntervalMs: (ms: number) => void;
+  selectAdapterType: (adapterType: DevAdapterType) => Promise<void>;
   selectVehicle: (vehicle: VehicleProfile) => Promise<void>;
   setScenario: (scenario: SimulationScenarioId) => void;
   updateFaultInjection: (partial: Partial<FaultInjectionConfig>) => void;
@@ -69,13 +96,16 @@ export interface AppState {
   getAdapter: () => DiagnosticAdapter;
 }
 
+type ManagedSimAdapter = SimulatedObdAdapter | MockEsp32Adapter;
+
 const defaultVehicle = SIMULATED_JAPANESE_VEHICLES[0];
-const simulatedAdapter = new SimulatedObdAdapter({
+let activeAdapter: ManagedSimAdapter = new SimulatedObdAdapter({
   vehicleProfile: defaultVehicle,
   scenario: 'misfire_lean_fault',
   latencyMs: 35,
 });
 
+let activeAdapterCleanup: (() => void) | null = null;
 let liveIntervalHandle: ReturnType<typeof setInterval> | null = null;
 
 function applyThemeClass(theme: 'light' | 'dark') {
@@ -89,36 +119,67 @@ function applyThemeClass(theme: 'light' | 'dark') {
 }
 
 export const useAppStore = create<AppState>((set, get) => {
-  simulatedAdapter.onAdapterEvent((event) => {
-    if (event.type === 'lifecycle_changed') {
-      set({
-        lifecycleState: event.state,
-        connectionState: simulatedAdapter.getStatus(),
-        adapterInfo: simulatedAdapter.getInfo(),
-        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
-        connectionError: event.error ? event.error.message : null,
-        ...(event.state !== 'ready' && get().isStreamingLive
-          ? { isStreamingLive: false }
-          : {}),
-      });
-      if (event.state !== 'ready' && liveIntervalHandle) {
-        clearInterval(liveIntervalHandle);
-        liveIntervalHandle = null;
+  const bindAdapterListeners = (adapter: ManagedSimAdapter) => {
+    activeAdapterCleanup?.();
+    const unsubEvent = adapter.onAdapterEvent((event) => {
+      if (adapter !== activeAdapter) return;
+      if (event.type === 'lifecycle_changed') {
+        const detailed =
+          adapter instanceof MockEsp32Adapter
+            ? adapter.getDetailedStage()
+            : event.state;
+        set({
+          lifecycleState: event.state,
+          detailedConnectionStage:
+            event.state === 'ready' ||
+            event.state === 'disconnected' ||
+            event.state === 'disconnecting' ||
+            event.state === 'error'
+              ? event.state
+              : detailed,
+          connectionState: adapter.getStatus(),
+          adapterInfo: adapter.getInfo(),
+          protocolIdentification: adapter.getProtocolIdentification(),
+          connectionError: event.error ? event.error.message : null,
+          ...(event.state !== 'ready' && get().isStreamingLive
+            ? { isStreamingLive: false }
+            : {}),
+        });
+        if (event.state !== 'ready' && liveIntervalHandle) {
+          clearInterval(liveIntervalHandle);
+          liveIntervalHandle = null;
+        }
+      } else if (event.type === 'protocol_identified') {
+        set({
+          protocolIdentification: event.identification,
+          adapterInfo: adapter.getInfo(),
+        });
+      } else if (event.type === 'unexpected_disconnect') {
+        get().stopLiveStream();
+        set({
+          detailedConnectionStage: 'error',
+          connectionError: event.reason,
+          protocolIdentification: adapter.getProtocolIdentification(),
+          adapterInfo: adapter.getInfo(),
+        });
       }
-    } else if (event.type === 'protocol_identified') {
-      set({
-        protocolIdentification: event.identification,
-        adapterInfo: simulatedAdapter.getInfo(),
-      });
-    } else if (event.type === 'unexpected_disconnect') {
-      get().stopLiveStream();
-      set({
-        connectionError: event.reason,
-        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
-        adapterInfo: simulatedAdapter.getInfo(),
-      });
-    }
-  });
+    });
+
+    const unsubStage =
+      adapter instanceof MockEsp32Adapter
+        ? adapter.onDetailedStageChange((stage) => {
+            if (adapter !== activeAdapter) return;
+            set({ detailedConnectionStage: stage });
+          })
+        : () => {};
+
+    activeAdapterCleanup = () => {
+      unsubEvent();
+      unsubStage();
+    };
+  };
+
+  bindAdapterListeners(activeAdapter);
 
   return {
     initialized: false,
@@ -136,10 +197,12 @@ export const useAppStore = create<AppState>((set, get) => {
       forceProtocolUnknown: false,
       faultProbability: 1,
     },
-    connectionState: simulatedAdapter.getStatus(),
-    lifecycleState: simulatedAdapter.getLifecycleState(),
-    adapterInfo: simulatedAdapter.getInfo(),
-    protocolIdentification: simulatedAdapter.getProtocolIdentification(),
+    adapterType: 'simulated_elm327',
+    detailedConnectionStage: activeAdapter.getLifecycleState(),
+    connectionState: activeAdapter.getStatus(),
+    lifecycleState: activeAdapter.getLifecycleState(),
+    adapterInfo: activeAdapter.getInfo(),
+    protocolIdentification: activeAdapter.getProtocolIdentification(),
     connectionError: null,
     isScanning: false,
     scanStepLabel: '',
@@ -151,7 +214,7 @@ export const useAppStore = create<AppState>((set, get) => {
     liveExchanges: [],
     lastClearedMessage: null,
 
-    getAdapter: () => simulatedAdapter,
+    getAdapter: () => activeAdapter,
 
     initializeApp: async () => {
       if (get().initialized) return;
@@ -160,7 +223,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const merged = savedSettings ?? DEFAULT_SETTINGS;
       const vehicle =
         (await db.vehicles.get(merged.selectedVehicleId)) ?? defaultVehicle;
-      simulatedAdapter.setVehicleProfile(vehicle);
+      activeAdapter.setVehicleProfile(vehicle);
       applyThemeClass(merged.theme);
       set({
         initialized: true,
@@ -168,8 +231,8 @@ export const useAppStore = create<AppState>((set, get) => {
         unitSystem: merged.unitSystem,
         pollingIntervalMs: merged.pollingIntervalMs,
         selectedVehicleId: vehicle.identity.id,
-        adapterInfo: simulatedAdapter.getInfo(),
-        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
+        adapterInfo: activeAdapter.getInfo(),
+        protocolIdentification: activeAdapter.getProtocolIdentification(),
       });
     },
 
@@ -197,20 +260,69 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    selectAdapterType: async (nextType) => {
+      if (nextType === get().adapterType) {
+        return;
+      }
+      if (get().isStreamingLive) {
+        get().stopLiveStream();
+      }
+      if (activeAdapter.getLifecycleState() !== 'disconnected') {
+        await activeAdapter.disconnect('Switched development adapter profile').catch(() => {});
+      }
+      activeAdapterCleanup?.();
+      activeAdapterCleanup = null;
+      if (activeAdapter instanceof MockEsp32Adapter) {
+        activeAdapter.dispose();
+      }
+
+      const currentVehicle = activeAdapter.getVehicleProfile();
+      const currentScenario = get().scenario;
+      const currentFaults = get().faultInjection;
+
+      activeAdapter =
+        nextType === 'mock_esp32'
+          ? new MockEsp32Adapter({
+              vehicleProfile: currentVehicle,
+              scenario: currentScenario,
+              latencyMs: 25,
+              faultInjection: currentFaults,
+            })
+          : new SimulatedObdAdapter({
+              vehicleProfile: currentVehicle,
+              scenario: currentScenario,
+              latencyMs: 35,
+              faultInjection: currentFaults,
+            });
+
+      bindAdapterListeners(activeAdapter);
+
+      set({
+        adapterType: nextType,
+        lifecycleState: activeAdapter.getLifecycleState(),
+        detailedConnectionStage: activeAdapter.getLifecycleState(),
+        connectionState: activeAdapter.getStatus(),
+        adapterInfo: activeAdapter.getInfo(),
+        protocolIdentification: activeAdapter.getProtocolIdentification(),
+        connectionError: null,
+        lastClearedMessage: null,
+      });
+    },
+
     selectVehicle: async (vehicle) => {
       const currentLifecycle = get().lifecycleState;
       if (get().isStreamingLive) {
         get().stopLiveStream();
       }
       if (currentLifecycle !== 'disconnected') {
-        await simulatedAdapter.disconnect('Vehicle profile switched');
+        await activeAdapter.disconnect('Vehicle profile switched');
       }
-      simulatedAdapter.setVehicleProfile(vehicle);
-      simulatedAdapter.resetScenarioDtcs();
+      activeAdapter.setVehicleProfile(vehicle);
+      activeAdapter.resetScenarioDtcs();
       set({
         selectedVehicleId: vehicle.identity.id,
-        adapterInfo: simulatedAdapter.getInfo(),
-        protocolIdentification: simulatedAdapter.getProtocolIdentification(),
+        adapterInfo: activeAdapter.getInfo(),
+        protocolIdentification: activeAdapter.getProtocolIdentification(),
         liveReadings: {},
         liveHistory: [],
         currentScanSession: null,
@@ -222,7 +334,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     setScenario: (scenario) => {
-      simulatedAdapter.setScenario(scenario);
+      activeAdapter.setScenario(scenario);
       set({
         scenario,
         lastClearedMessage: null,
@@ -231,7 +343,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     updateFaultInjection: (partial) => {
       const next = { ...get().faultInjection, ...partial };
-      simulatedAdapter.setFaultInjection(next);
+      activeAdapter.setFaultInjection(next);
       set({ faultInjection: next });
     },
 
@@ -242,7 +354,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set({ connectionError: null, lastClearedMessage: null });
       try {
-        await simulatedAdapter.connect({ timeoutMs: 2500 });
+        await activeAdapter.connect({ timeoutMs: 2500 });
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'Failed to connect simulated adapter.';
@@ -252,7 +364,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     disconnectAdapter: async () => {
       get().stopLiveStream();
-      await simulatedAdapter.disconnect();
+      await activeAdapter.disconnect();
       set({ connectionError: null });
     },
 
@@ -275,7 +387,7 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const scenarioLabel = SIMULATION_SCENARIOS[get().scenario].label;
         const { session } = await runFullDiagnosticScan(
-          simulatedAdapter,
+          activeAdapter,
           vehicle,
           scenarioLabel,
           (stepLabel, percent) => {
@@ -340,7 +452,7 @@ export const useAppStore = create<AppState>((set, get) => {
           if (get().lifecycleState !== 'ready') break;
           try {
             const { reading, exchange } = await pollSingleSensorPid(
-              simulatedAdapter,
+              activeAdapter,
               pid,
               vehicle
             );
@@ -383,7 +495,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     clearSimulatedDtcs: async (vehicle) => {
       if (get().lifecycleState !== 'ready') return;
-      const info = simulatedAdapter.getInfo();
+      const info = activeAdapter.getInfo();
       if (info.adapterKind !== 'simulated' || !info.isSimulated) {
         set({
           connectionError:
@@ -392,7 +504,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
 
-      const res = await simulatedAdapter.sendRequest({
+      const res = await activeAdapter.sendRequest({
         mode: '04',
         rawCommand: '04',
         timeoutMs: 1500,

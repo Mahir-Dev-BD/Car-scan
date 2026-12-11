@@ -41,11 +41,16 @@ export const AppShell: React.FC = () => {
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
   const lifecycleState = useAppStore((s) => s.lifecycleState);
+  const detailedConnectionStage = useAppStore((s) => s.detailedConnectionStage);
   const adapterInfo = useAppStore((s) => s.adapterInfo);
 
   const pageTitle = getPageTitle(location.pathname);
 
-  const connectionText = formatLifecycleLabel(lifecycleState, adapterInfo.adapterKind);
+  const connectionText = formatLifecycleLabel(
+    lifecycleState,
+    adapterInfo.adapterKind,
+    detailedConnectionStage
+  );
 
   const connectionColor =
     lifecycleState === 'ready'

@@ -1,11 +1,11 @@
-# KurumaDiag — Japanese Automotive Diagnostic Platform (Milestone 3A)
+# KurumaDiag — Japanese Automotive Diagnostic Platform (Milestone 3B.2)
 
 KurumaDiag is an offline-capable Progressive Web Application (PWA) and modular TypeScript workspace for OBD-II automotive diagnostics and vehicle compatibility intelligence, targeting Japanese domestic (`JDM`), Bangladeshi reconditioned import (`BD_IMPORT`), and international export (`GLOBAL`) vehicles.
 
 > **Important Scope & Simulation Notice**
-> - **No physical adapter or vehicle communication has been implemented or verified in Milestone 3A.**
-> - All diagnostic exchanges, ECU responses, DTCs, freeze-frame snapshots, protocol identifications, and seeded vehicle fixtures remain **simulated** in-memory via `SimulatedTransport` and `SimulatedObdAdapter`.
-> - Web Serial drivers, Web Bluetooth drivers, ESP32 firmware, OEM proprietary protocols, UDS write routines, and AI fault diagnosis are **not** implemented in Milestone 3A.
+> - **No physical adapter, ESP32 firmware, or physical vehicle communication has been implemented or verified.**
+> - All diagnostic exchanges, ECU responses, DTCs, freeze-frame snapshots, protocol identifications, and seeded vehicle fixtures remain **simulated** in-memory via `SimulatedTransport` / `SimulatedObdAdapter` and the software-only `MockEsp32Transport` / `MockEsp32Adapter`.
+> - Physical Web Serial hardware drivers, WebSocket Wi-Fi network drivers, Web Bluetooth drivers, ESP32 firmware, OEM proprietary protocols, UDS write routines, and AI fault diagnosis are **not** implemented.
 > - Sample vehicle profiles are development fixtures (`simulated_example`) or user-entered unverified profiles (`unverified`) and do **not** represent verified real-world compatibility claims.
 
 ## Architecture
@@ -24,7 +24,7 @@ Diagnostic Runner (src/services/diagnosticRunner.ts)
 
 - `src/` — React 19 + TypeScript + Vite + Tailwind CSS v4 + Zustand + TanStack Query + Dexie v3 (IndexedDB) + Apache ECharts + Workbox PWA frontend, including Vehicle Discovery (`My Garage`), Compatibility Detail (`/garage/:id`), and live lifecycle/protocol state indicators.
 - `packages/adapter-interface` — Hardware-independent `DiagnosticTransport` and `DiagnosticAdapter` contracts, `TransportBackedAdapter`, 7-state `AdapterLifecycleMachine`, FIFO `SerializedRequestQueue` with epoch isolation and `AbortSignal` cancellation, explicit `ProtocolIdentificationResult` probes, Zod schemas, and read-only OBD-II command safety allowlisting.
-- `packages/simulator` — `SimulatedTransport` (implementing `DiagnosticTransport`) and `SimulatedObdAdapter` (extending `TransportBackedAdapter`) with deterministic vehicle physics, fault injection, unexpected disconnect simulation, and simulation-only Mode `04` clearing.
+- `packages/simulator` — `SimulatedTransport` / `SimulatedObdAdapter` plus `MockEsp32Transport` / `MockEsp32Adapter` (software-only ESP32 bridge simulation exercising the versioned ESP32 JSON protocol, framing decoders, correlation, expiration, and deterministic failure scenarios) with vehicle physics, fault injection, unexpected disconnect simulation, and simulation-only Mode `04` clearing.
 - `packages/diagnostic-core` — Raw hex frame validation, SAE J1979 Mode `01`/`02`/`03`/`07`/`0A`/`09` decoders, structured PID `01` monitor readiness decoder, ISO 3779 VIN vs non-standard identifier validation, protocol-aware DTC decoding without implicit CAN assumptions, and Zod schemas.
 - `packages/vehicle-data` — Normalized vehicle intelligence model separating Manufacturers (all 9 Japanese brands), Models, Generations, Model-Year Ranges, Market Variants (`JDM`, `BD_IMPORT`, `GLOBAL`), Engine/Transmission/ECU Configurations, Diagnostic Capability Profiles, and Compatibility Evidence provenance.
 - `backend/` — Minimal FastAPI + Pydantic + PostgreSQL session scaffold (`GET /api/health`).
@@ -77,12 +77,12 @@ The transport contract is designed to accommodate future Web Serial, Web Bluetoo
 
 ## What Is Simulated vs Physically Tested
 
-- **Simulated & unit-tested**: Transport lifecycle transitions, serialized FIFO request queueing, cancellation, timeouts, disconnect-while-pending, unexpected disconnect recovery, protocol identification probes (including unknown/unsupported states), safety command allowlist enforcement, ESP32 communication protocol v1.0.0 schemas/framing/session correlation contracts, raw-hex OBD-II decoders, IndexedDB persistence, and simulator scenarios.
-- **Not implemented or tested**: Any physical OBD-II adapter, ESP32 firmware, TWAI/CAN transceiver, K-Line hardware, Web Serial/WebSocket/Web Bluetooth I/O, or real vehicle ECU communication.
+- **Simulated & unit-tested**: Transport lifecycle transitions, serialized FIFO request queueing, cancellation, timeouts, disconnect-while-pending, unexpected disconnect recovery, protocol identification probes (including unknown/unsupported states), safety command allowlist enforcement, ESP32 communication protocol v1.0.0 schemas/framing/session correlation contracts, software-only `MockEsp32Transport` protocol flow and failure scenarios, raw-hex OBD-II decoders, IndexedDB persistence, and simulator scenarios.
+- **Not implemented or tested**: Any physical OBD-II adapter, ESP32 firmware, TWAI/CAN transceiver, K-Line hardware, browser Web Serial/WebSocket/Web Bluetooth I/O, or real vehicle ECU communication.
 
-## ESP32 Communication Protocol Specification (Milestone 3B.1)
+## ESP32 Communication Protocol & Mock Bridge (Milestones 3B.1 & 3B.2)
 
-See [`docs/esp32-communication-protocol.md`](./docs/esp32-communication-protocol.md) for the complete versioned JSON protocol specification (`packages/adapter-interface/src/esp32/`), covering envelope structure, all 24 message types, semver handshake negotiation, Web Serial NDJSON & WebSocket framing rules, safety restrictions, and hardware capability vs physical protocol provenance.
+See [`docs/esp32-communication-protocol.md`](./docs/esp32-communication-protocol.md) for the complete versioned JSON protocol specification (`packages/adapter-interface/src/esp32/`) and the software-only `MockEsp32Transport` / `MockEsp32Adapter` development bridge (`packages/simulator/src/MockEsp32Transport.ts`). You can switch between `Simulated ELM327 Adapter` and `Mock ESP32 Bridge Adapter (Simulated)` in the Dashboard or Diagnostics pages.
 
 ## Prerequisites & Package Manager
 

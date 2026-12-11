@@ -13,7 +13,7 @@ import {
   useDiagnosticSessions,
   useGarageVehicles,
 } from '../hooks/useDiagnosticQueries';
-import { useAppStore } from '../store/useAppStore';
+import { DEV_ADAPTER_OPTIONS, useAppStore, type DevAdapterType } from '../store/useAppStore';
 import {
   formatAdapterKindLabel,
   formatLifecycleLabel,
@@ -28,10 +28,14 @@ export const DashboardPage: React.FC = () => {
   const { data: sessions = [], isLoading: sessionsLoading } = useDiagnosticSessions();
 
   const selectedVehicleId = useAppStore((s) => s.selectedVehicleId);
+  const adapterType = useAppStore((s) => s.adapterType);
   const lifecycleState = useAppStore((s) => s.lifecycleState);
+  const detailedConnectionStage = useAppStore((s) => s.detailedConnectionStage);
   const adapterInfo = useAppStore((s) => s.adapterInfo);
   const protocolIdentification = useAppStore((s) => s.protocolIdentification);
   const connectionError = useAppStore((s) => s.connectionError);
+  const isScanning = useAppStore((s) => s.isScanning);
+  const selectAdapterType = useAppStore((s) => s.selectAdapterType);
   const connectAdapter = useAppStore((s) => s.connectAdapter);
   const disconnectAdapter = useAppStore((s) => s.disconnectAdapter);
 
@@ -170,8 +174,37 @@ export const DashboardPage: React.FC = () => {
 
             <div className="mt-3">
               <p className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                {formatLifecycleLabel(lifecycleState, adapterInfo.adapterKind)}
+                {formatLifecycleLabel(
+                  lifecycleState,
+                  adapterInfo.adapterKind,
+                  detailedConnectionStage
+                )}
               </p>
+              <div className="mt-2.5">
+                <label
+                  htmlFor="dashboard-adapter-select"
+                  className="block text-[11px] font-medium text-slate-500 dark:text-slate-400"
+                >
+                  Development Adapter (Simulated)
+                </label>
+                <select
+                  id="dashboard-adapter-select"
+                  value={adapterType}
+                  disabled={
+                    isScanning ||
+                    lifecycleState === 'connecting' ||
+                    lifecycleState === 'disconnecting'
+                  }
+                  onChange={(e) => void selectAdapterType(e.target.value as DevAdapterType)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                >
+                  {DEV_ADAPTER_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <dl className="mt-2.5 space-y-1 text-xs text-slate-600 dark:text-slate-400">
                 <div className="flex items-center justify-between gap-2">
                   <dt>Adapter Type:</dt>
@@ -221,7 +254,11 @@ export const DashboardPage: React.FC = () => {
                 className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200"
               >
                 {lifecycleState === 'connecting'
-                  ? 'Connecting...'
+                  ? detailedConnectionStage === 'handshaking'
+                    ? 'Handshaking...'
+                    : detailedConnectionStage === 'discovering_capabilities'
+                    ? 'Discovering capabilities...'
+                    : 'Connecting...'
                   : lifecycleState === 'disconnecting'
                   ? 'Disconnecting...'
                   : 'Connect Simulator'}
