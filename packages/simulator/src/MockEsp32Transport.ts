@@ -110,6 +110,7 @@ function parseHexBytesSafe(hex: string): number[] {
 
 interface PendingControlWaiter {
   correlationId: string;
+  generation: number;
   expectedKind: 'handshake' | 'adapter_info' | 'capabilities' | 'connected' | 'disconnected' | 'status_update' | 'heartbeat_ack';
   resolve: (msg: Esp32ProtocolMessage) => void;
   reject: (err: AdapterError) => void;
@@ -118,6 +119,7 @@ interface PendingControlWaiter {
 interface PendingDiagnosticWaiter {
   wireRequestId: string;
   callerRequestId: string;
+  generation: number;
   rawCommand: string;
   startedAtMs: number;
   expiresAtMs: number;
@@ -125,6 +127,14 @@ interface PendingDiagnosticWaiter {
   cleanupSignal: () => void;
   resolve: (res: TransportResponse) => void;
   reject: (err: AdapterError) => void;
+}
+
+interface ActiveConnectAttempt {
+  epoch: number;
+  generation: number;
+  cancelled: boolean;
+  superseded: boolean;
+  cancelReason?: string;
 }
 
 /**
@@ -156,12 +166,16 @@ export class MockEsp32Transport implements DiagnosticTransport {
   private simulatedProtocolOverride?: string;
 
   private session: Esp32ProtocolSession;
+  private sessionSequenceFloor = 0;
   private hostDecoder: SerialJsonFrameDecoder;
   private peerDecoder: SerialJsonFrameDecoder;
 
   private status: TransportConnectionStatus = 'disconnected';
   private detailedStage: MockEsp32ConnectionStage = 'disconnected';
   private connectionEpoch = 0;
+  private lifecycleGeneration = 0;
+  private activeConnectAttempt: ActiveConnectAttempt | null = null;
+  private pendingBackingCleanup: Promise<void> | null = null;
   private connectedAt?: string;
   private startedAtMs: number;
   private peerMessageSeq = 0;
@@ -209,10 +223,17 @@ export class MockEsp32Transport implements DiagnosticTransport {
   }
 
   private createFreshSession(): Esp32ProtocolSession {
+    if (this.session) {
+      this.sessionSequenceFloor = Math.max(
+        this.sessionSequenceFloor,
+        this.session.getSequenceCounter()
+      );
+    }
     return new Esp32ProtocolSession({
       now: this.now,
       controlTimeoutMs: this.controlTimeoutMs,
       safetyContext: { adapterKind: 'simulated', isSimulated: true },
+      initialSequence: this.sessionSequenceFloor,
     });
   }
 
@@ -298,6 +319,14 @@ export class MockEsp32Transport implements DiagnosticTransport {
 
   public hasActiveExpirationScheduler(): boolean {
     return this.expirationTimer !== null;
+  }
+
+  public getPendingTimerCount(): number {
+    return this.pendingTimers.size;
+  }
+
+  public getPendingControlWaiterCount(): number {
+    return this.pendingControlWaiters.size;
   }
 
   public isDisposed(): boolean {
@@ -407,9 +436,16 @@ export class MockEsp32Transport implements DiagnosticTransport {
     return `esp32-${prefix}-${this.peerMessageSeq}`;
   }
 
-  private scheduleTimer(callback: () => void, delayMs: number): ReturnType<typeof setTimeout> {
+  private scheduleTimer(
+    callback: () => void,
+    delayMs: number,
+    expectedGeneration: number = this.lifecycleGeneration
+  ): ReturnType<typeof setTimeout> {
     const handle = setTimeout(() => {
       this.pendingTimers.delete(handle);
+      if (this.disposed || expectedGeneration !== this.lifecycleGeneration) {
+        return;
+      }
       callback();
     }, Math.max(0, delayMs));
     this.pendingTimers.add(handle);
@@ -421,6 +457,50 @@ export class MockEsp32Transport implements DiagnosticTransport {
       clearTimeout(handle);
     }
     this.pendingTimers.clear();
+  }
+
+  private rejectWaitersBeforeGeneration(
+    minActiveGeneration: number,
+    error: AdapterError
+  ): void {
+    for (const [id, waiter] of this.pendingControlWaiters.entries()) {
+      if (waiter.generation < minActiveGeneration) {
+        this.pendingControlWaiters.delete(id);
+        waiter.reject(error);
+      }
+    }
+    if (
+      this.pendingDiagnosticWaiter &&
+      this.pendingDiagnosticWaiter.generation < minActiveGeneration
+    ) {
+      const waiter = this.pendingDiagnosticWaiter;
+      this.pendingDiagnosticWaiter = null;
+      waiter.cleanupSignal();
+      waiter.abortController.abort();
+      waiter.reject(error);
+    }
+  }
+
+  private rejectWaitersForGeneration(
+    targetGeneration: number,
+    error: AdapterError
+  ): void {
+    for (const [id, waiter] of this.pendingControlWaiters.entries()) {
+      if (waiter.generation === targetGeneration) {
+        this.pendingControlWaiters.delete(id);
+        waiter.reject(error);
+      }
+    }
+    if (
+      this.pendingDiagnosticWaiter &&
+      this.pendingDiagnosticWaiter.generation === targetGeneration
+    ) {
+      const waiter = this.pendingDiagnosticWaiter;
+      this.pendingDiagnosticWaiter = null;
+      waiter.cleanupSignal();
+      waiter.abortController.abort();
+      waiter.reject(error);
+    }
   }
 
   private startExpirationScheduler(): void {
@@ -624,9 +704,32 @@ export class MockEsp32Transport implements DiagnosticTransport {
     this.handlePeerInboundMessage(wsOutcome.message);
   }
 
-  private deliverPeerEnvelopeToHost(envelope: Esp32ProtocolMessage): void {
+  private deliverPeerEnvelopeToHost(
+    envelope: Esp32ProtocolMessage,
+    expectedGeneration?: number
+  ): void {
+    if (
+      expectedGeneration !== undefined &&
+      (this.disposed || expectedGeneration !== this.lifecycleGeneration)
+    ) {
+      this.lateResponsesRejected += 1;
+      return;
+    }
     const wireFrame = this.encodeEnvelopeForChannel(envelope);
     this.deliverRawWireToHost(wireFrame);
+  }
+
+  /**
+   * Simulates arrival of a peer frame (or raw wire payload) directly through the host
+   * framing decoder and protocol session validator. Useful for testing late/stale frames.
+   */
+  public simulateLatePeerFrame(frameOrEnvelope: Esp32ProtocolMessage | string | Uint8Array): void {
+    if (this.disposed) return;
+    if (typeof frameOrEnvelope === 'string' || frameOrEnvelope instanceof Uint8Array) {
+      this.deliverRawWireToHost(frameOrEnvelope);
+      return;
+    }
+    this.deliverPeerEnvelopeToHost(frameOrEnvelope);
   }
 
   private deliverRawWireToHost(rawWire: string | Uint8Array): void {
@@ -909,6 +1012,8 @@ export class MockEsp32Transport implements DiagnosticTransport {
   private handlePeerUnexpectedDisconnect(reason: string): void {
     if (this.status === 'disconnected') return;
     const activeEpoch = this.connectionEpoch;
+    this.activeConnectAttempt = null;
+    this.lifecycleGeneration += 1;
     this.stopExpirationScheduler();
     this.clearAllPendingTimers();
     this.connectedAt = undefined;
@@ -1011,6 +1116,7 @@ export class MockEsp32Transport implements DiagnosticTransport {
   private handlePeerInboundMessage(msg: Esp32ProtocolMessage): void {
     const version =
       this.session.getNegotiatedProtocolVersion() ?? ESP32_PROTOCOL_VERSION;
+    const msgGeneration = this.lifecycleGeneration;
 
     switch (msg.type) {
       case 'hello': {
@@ -1040,14 +1146,27 @@ export class MockEsp32Transport implements DiagnosticTransport {
           this.nowIso()
         );
 
-        this.scheduleTimer(() => {
-          if (!evalResult.supported) {
-            this.deliverPeerEnvelopeToHost(evalResult.versionUnsupported);
-            return;
-          }
-          this.deliverPeerEnvelopeToHost(evalResult.helloAck);
-          this.deliverPeerEnvelopeToHost(evalResult.versionSupported);
-        }, 2);
+        this.scheduleTimer(
+          () => {
+            if (!evalResult.supported) {
+              this.deliverPeerEnvelopeToHost(
+                evalResult.versionUnsupported,
+                msgGeneration
+              );
+              return;
+            }
+            this.deliverPeerEnvelopeToHost(evalResult.helloAck, msgGeneration);
+            if (this.disposed || msgGeneration !== this.lifecycleGeneration) {
+              return;
+            }
+            this.deliverPeerEnvelopeToHost(
+              evalResult.versionSupported,
+              msgGeneration
+            );
+          },
+          2,
+          msgGeneration
+        );
         return;
       }
 
@@ -1056,46 +1175,60 @@ export class MockEsp32Transport implements DiagnosticTransport {
           return;
         }
         if (this.failureScenario === 'adapter_info_failure') {
-          this.scheduleTimer(() => {
-            this.deliverPeerEnvelopeToHost({
-              protocolVersion: version,
-              type: 'error',
-              messageId: this.nextPeerMessageId('info-err'),
-              correlationId: msg.correlationId,
-              timestamp: this.nowIso(),
-              payload: {
-                relatedMessageId: msg.messageId,
-                relatedType: 'get_adapter_info',
-              },
-              error: createEsp32ProtocolError(
-                'INTERNAL_ADAPTER_FAILURE',
-                'Simulated adapter_info failure on Mock ESP32 bridge.'
-              ),
-            });
-          }, 2);
+          this.scheduleTimer(
+            () => {
+              this.deliverPeerEnvelopeToHost(
+                {
+                  protocolVersion: version,
+                  type: 'error',
+                  messageId: this.nextPeerMessageId('info-err'),
+                  correlationId: msg.correlationId,
+                  timestamp: this.nowIso(),
+                  payload: {
+                    relatedMessageId: msg.messageId,
+                    relatedType: 'get_adapter_info',
+                  },
+                  error: createEsp32ProtocolError(
+                    'INTERNAL_ADAPTER_FAILURE',
+                    'Simulated adapter_info failure on Mock ESP32 bridge.'
+                  ),
+                },
+                msgGeneration
+              );
+            },
+            2,
+            msgGeneration
+          );
           return;
         }
 
-        this.scheduleTimer(() => {
-          this.deliverPeerEnvelopeToHost({
-            protocolVersion: version,
-            type: 'adapter_info',
-            messageId: this.nextPeerMessageId('info'),
-            correlationId: msg.correlationId,
-            timestamp: this.nowIso(),
-            payload: {
-              adapterId: MOCK_ESP32_ADAPTER_ID,
-              adapterName: MOCK_ESP32_ADAPTER_NAME,
-              adapterKind: 'simulated',
-              firmwareVersion: MOCK_ESP32_FIRMWARE_VERSION,
-              hardwareRevision: MOCK_ESP32_HARDWARE_REVISION,
-              transportChannel: this.framingChannel,
-              lifecycleState: 'connected',
-              protocolState: this.buildSimulatedProtocolState(),
-              isSimulated: true,
-            },
-          });
-        }, 2);
+        this.scheduleTimer(
+          () => {
+            this.deliverPeerEnvelopeToHost(
+              {
+                protocolVersion: version,
+                type: 'adapter_info',
+                messageId: this.nextPeerMessageId('info'),
+                correlationId: msg.correlationId,
+                timestamp: this.nowIso(),
+                payload: {
+                  adapterId: MOCK_ESP32_ADAPTER_ID,
+                  adapterName: MOCK_ESP32_ADAPTER_NAME,
+                  adapterKind: 'simulated',
+                  firmwareVersion: MOCK_ESP32_FIRMWARE_VERSION,
+                  hardwareRevision: MOCK_ESP32_HARDWARE_REVISION,
+                  transportChannel: this.framingChannel,
+                  lifecycleState: 'connected',
+                  protocolState: this.buildSimulatedProtocolState(),
+                  isSimulated: true,
+                },
+              },
+              msgGeneration
+            );
+          },
+          2,
+          msgGeneration
+        );
         return;
       }
 
@@ -1104,146 +1237,216 @@ export class MockEsp32Transport implements DiagnosticTransport {
           return;
         }
         if (this.failureScenario === 'capability_discovery_failure') {
-          this.scheduleTimer(() => {
-            this.deliverPeerEnvelopeToHost({
-              protocolVersion: version,
-              type: 'error',
-              messageId: this.nextPeerMessageId('caps-err'),
-              correlationId: msg.correlationId,
-              timestamp: this.nowIso(),
-              payload: {
-                relatedMessageId: msg.messageId,
-                relatedType: 'get_capabilities',
-              },
-              error: createEsp32ProtocolError(
-                'HARDWARE_COMMUNICATION_FAILURE',
-                'Simulated capability discovery failure on Mock ESP32 bridge.'
-              ),
-            });
-          }, 2);
+          this.scheduleTimer(
+            () => {
+              this.deliverPeerEnvelopeToHost(
+                {
+                  protocolVersion: version,
+                  type: 'error',
+                  messageId: this.nextPeerMessageId('caps-err'),
+                  correlationId: msg.correlationId,
+                  timestamp: this.nowIso(),
+                  payload: {
+                    relatedMessageId: msg.messageId,
+                    relatedType: 'get_capabilities',
+                  },
+                  error: createEsp32ProtocolError(
+                    'HARDWARE_COMMUNICATION_FAILURE',
+                    'Simulated capability discovery failure on Mock ESP32 bridge.'
+                  ),
+                },
+                msgGeneration
+              );
+            },
+            2,
+            msgGeneration
+          );
           return;
         }
 
-        this.scheduleTimer(() => {
-          this.deliverPeerEnvelopeToHost({
-            protocolVersion: version,
-            type: 'capabilities',
-            messageId: this.nextPeerMessageId('caps'),
-            correlationId: msg.correlationId,
-            timestamp: this.nowIso(),
-            payload: {
-              capabilities: this.buildSimulatedHardwareCapabilities(),
-              protocolState: this.buildSimulatedProtocolState(),
-            },
-          });
-        }, 2);
+        this.scheduleTimer(
+          () => {
+            this.deliverPeerEnvelopeToHost(
+              {
+                protocolVersion: version,
+                type: 'capabilities',
+                messageId: this.nextPeerMessageId('caps'),
+                correlationId: msg.correlationId,
+                timestamp: this.nowIso(),
+                payload: {
+                  capabilities: this.buildSimulatedHardwareCapabilities(),
+                  protocolState: this.buildSimulatedProtocolState(),
+                },
+              },
+              msgGeneration
+            );
+          },
+          2,
+          msgGeneration
+        );
         return;
       }
 
       case 'connect': {
-        this.scheduleTimer(() => {
-          void this.backingTransport
-            .connect({
-              protocol: msg.payload.preferredProtocol,
-              timeoutMs: msg.payload.timeoutMs,
-            })
-            .then(() => {
-              this.deliverPeerEnvelopeToHost({
-                protocolVersion: version,
-                type: 'connected',
-                messageId: this.nextPeerMessageId('conn'),
-                correlationId: msg.correlationId,
-                timestamp: this.nowIso(),
-                payload: {
-                  connectionEpoch: this.connectionEpoch,
-                  transportChannel: this.framingChannel,
-                  lifecycleState: 'ready',
-                  protocolState: this.buildSimulatedProtocolState(),
-                },
+        this.scheduleTimer(
+          () => {
+            const runBackingConnect = async () => {
+              if (this.pendingBackingCleanup) {
+                await this.pendingBackingCleanup;
+              }
+              if (this.disposed || msgGeneration !== this.lifecycleGeneration) {
+                return;
+              }
+              const meta = await this.backingTransport.connect({
+                protocol: msg.payload.preferredProtocol,
+                timeoutMs: msg.payload.timeoutMs,
               });
-            })
-            .catch((err) => {
-              this.deliverPeerEnvelopeToHost({
-                protocolVersion: version,
-                type: 'error',
-                messageId: this.nextPeerMessageId('conn-err'),
-                correlationId: msg.correlationId,
-                timestamp: this.nowIso(),
-                payload: {
-                  relatedMessageId: msg.messageId,
-                  relatedType: 'connect',
+              if (this.disposed || msgGeneration !== this.lifecycleGeneration) {
+                this.lateResponsesRejected += 1;
+                if (
+                  meta &&
+                  !this.disposed &&
+                  this.status === 'disconnected' &&
+                  !this.activeConnectAttempt
+                ) {
+                  void this.backingTransport
+                    .disconnect('Stale connection attempt cleanup')
+                    .catch(() => {});
+                }
+                return;
+              }
+              this.deliverPeerEnvelopeToHost(
+                {
+                  protocolVersion: version,
+                  type: 'connected',
+                  messageId: this.nextPeerMessageId('conn'),
+                  correlationId: msg.correlationId,
+                  timestamp: this.nowIso(),
+                  payload: {
+                    connectionEpoch: this.connectionEpoch,
+                    transportChannel: this.framingChannel,
+                    lifecycleState: 'ready',
+                    protocolState: this.buildSimulatedProtocolState(),
+                  },
                 },
-                error: createEsp32ProtocolError(
-                  'HARDWARE_COMMUNICATION_FAILURE',
-                  err instanceof Error
-                    ? err.message
-                    : 'Mock ESP32 connect failed.'
-                ),
-              });
+                msgGeneration
+              );
+            };
+            void runBackingConnect().catch((err) => {
+              if (this.disposed || msgGeneration !== this.lifecycleGeneration) {
+                return;
+              }
+              this.deliverPeerEnvelopeToHost(
+                {
+                  protocolVersion: version,
+                  type: 'error',
+                  messageId: this.nextPeerMessageId('conn-err'),
+                  correlationId: msg.correlationId,
+                  timestamp: this.nowIso(),
+                  payload: {
+                    relatedMessageId: msg.messageId,
+                    relatedType: 'connect',
+                  },
+                  error: createEsp32ProtocolError(
+                    'HARDWARE_COMMUNICATION_FAILURE',
+                    err instanceof Error
+                      ? err.message
+                      : 'Mock ESP32 connect failed.'
+                  ),
+                },
+                msgGeneration
+              );
             });
-        }, 2);
+          },
+          2,
+          msgGeneration
+        );
         return;
       }
 
       case 'disconnect': {
-        this.scheduleTimer(() => {
-          void this.backingTransport
-            .disconnect(msg.payload.reason)
-            .catch(() => {})
-            .finally(() => {
-              this.deliverPeerEnvelopeToHost({
-                protocolVersion: version,
-                type: 'disconnected',
-                messageId: this.nextPeerMessageId('disc'),
-                correlationId: msg.correlationId,
-                timestamp: this.nowIso(),
-                payload: {
-                  connectionEpoch: this.connectionEpoch,
-                  reason: msg.payload.reason ?? 'Client requested disconnect',
-                  expected: true,
-                },
+        this.scheduleTimer(
+          () => {
+            void this.backingTransport
+              .disconnect(msg.payload.reason)
+              .catch(() => {})
+              .finally(() => {
+                if (this.disposed || msgGeneration !== this.lifecycleGeneration) {
+                  return;
+                }
+                this.deliverPeerEnvelopeToHost(
+                  {
+                    protocolVersion: version,
+                    type: 'disconnected',
+                    messageId: this.nextPeerMessageId('disc'),
+                    correlationId: msg.correlationId,
+                    timestamp: this.nowIso(),
+                    payload: {
+                      connectionEpoch: this.connectionEpoch,
+                      reason: msg.payload.reason ?? 'Client requested disconnect',
+                      expected: true,
+                    },
+                  },
+                  msgGeneration
+                );
               });
-            });
-        }, 2);
+          },
+          2,
+          msgGeneration
+        );
         return;
       }
 
       case 'status_request': {
-        this.scheduleTimer(() => {
-          this.deliverPeerEnvelopeToHost({
-            protocolVersion: version,
-            type: 'status_update',
-            messageId: this.nextPeerMessageId('stat'),
-            correlationId: msg.correlationId,
-            timestamp: this.nowIso(),
-            payload: {
-              lifecycleState: this.status === 'connected' ? 'ready' : 'disconnected',
-              connectionEpoch: this.connectionEpoch,
-              activeRequestId: this.pendingDiagnosticWaiter?.wireRequestId ?? null,
-              queueDepth: this.pendingDiagnosticWaiter ? 1 : 0,
-              uptimeMs: Math.max(0, Math.round(this.now() - this.startedAtMs)),
-              protocolState: this.buildSimulatedProtocolState(),
-            },
-          });
-        }, 1);
+        this.scheduleTimer(
+          () => {
+            this.deliverPeerEnvelopeToHost(
+              {
+                protocolVersion: version,
+                type: 'status_update',
+                messageId: this.nextPeerMessageId('stat'),
+                correlationId: msg.correlationId,
+                timestamp: this.nowIso(),
+                payload: {
+                  lifecycleState: this.status === 'connected' ? 'ready' : 'disconnected',
+                  connectionEpoch: this.connectionEpoch,
+                  activeRequestId: this.pendingDiagnosticWaiter?.wireRequestId ?? null,
+                  queueDepth: this.pendingDiagnosticWaiter ? 1 : 0,
+                  uptimeMs: Math.max(0, Math.round(this.now() - this.startedAtMs)),
+                  protocolState: this.buildSimulatedProtocolState(),
+                },
+              },
+              msgGeneration
+            );
+          },
+          1,
+          msgGeneration
+        );
         return;
       }
 
       case 'heartbeat': {
-        this.scheduleTimer(() => {
-          this.deliverPeerEnvelopeToHost({
-            protocolVersion: version,
-            type: 'heartbeat_ack',
-            messageId: this.nextPeerMessageId('hb'),
-            correlationId: msg.correlationId,
-            timestamp: this.nowIso(),
-            payload: {
-              sequence: msg.payload.sequence,
-              lifecycleState: this.status === 'connected' ? 'ready' : 'disconnected',
-              uptimeMs: Math.max(0, Math.round(this.now() - this.startedAtMs)),
-            },
-          });
-        }, 1);
+        this.scheduleTimer(
+          () => {
+            this.deliverPeerEnvelopeToHost(
+              {
+                protocolVersion: version,
+                type: 'heartbeat_ack',
+                messageId: this.nextPeerMessageId('hb'),
+                correlationId: msg.correlationId,
+                timestamp: this.nowIso(),
+                payload: {
+                  sequence: msg.payload.sequence,
+                  lifecycleState: this.status === 'connected' ? 'ready' : 'disconnected',
+                  uptimeMs: Math.max(0, Math.round(this.now() - this.startedAtMs)),
+                },
+              },
+              msgGeneration
+            );
+          },
+          1,
+          msgGeneration
+        );
         return;
       }
 
@@ -1255,34 +1458,42 @@ export class MockEsp32Transport implements DiagnosticTransport {
         ) {
           this.pendingDiagnosticWaiter.abortController.abort();
         }
-        this.scheduleTimer(() => {
-          this.deliverPeerEnvelopeToHost({
-            protocolVersion: version,
-            type: 'diagnostic_cancelled',
-            messageId: this.nextPeerMessageId('canc'),
-            correlationId: targetId,
-            timestamp: this.nowIso(),
-            payload: {
-              targetRequestId: targetId,
-              cancelled: true,
-              wireStopped: true,
-              reason:
-                msg.payload.reason ??
-                'Cancelled by caller before simulated response completed.',
-            },
-          });
-        }, 1);
+        this.scheduleTimer(
+          () => {
+            this.deliverPeerEnvelopeToHost(
+              {
+                protocolVersion: version,
+                type: 'diagnostic_cancelled',
+                messageId: this.nextPeerMessageId('canc'),
+                correlationId: targetId,
+                timestamp: this.nowIso(),
+                payload: {
+                  targetRequestId: targetId,
+                  cancelled: true,
+                  wireStopped: true,
+                  reason:
+                    msg.payload.reason ??
+                    'Cancelled by caller before simulated response completed.',
+                },
+              },
+              msgGeneration
+            );
+          },
+          1,
+          msgGeneration
+        );
         return;
       }
 
       case 'diagnostic_request': {
-        void this.handlePeerDiagnosticRequest(msg);
+        void this.handlePeerDiagnosticRequest(msg, msgGeneration);
       }
     }
   }
 
   private async handlePeerDiagnosticRequest(
-    msg: Esp32MessageByType<'diagnostic_request'>
+    msg: Esp32MessageByType<'diagnostic_request'>,
+    msgGeneration: number = this.lifecycleGeneration
   ): Promise<void> {
     const version =
       this.session.getNegotiatedProtocolVersion() ?? ESP32_PROTOCOL_VERSION;
@@ -1309,11 +1520,15 @@ export class MockEsp32Transport implements DiagnosticTransport {
     }
 
     if (this.failureScenario === 'unexpected_disconnect') {
-      this.scheduleTimer(() => {
-        this.simulateUnexpectedDisconnect(
-          'Simulated unexpected ESP32 disconnect during diagnostic_request'
-        );
-      }, 5);
+      this.scheduleTimer(
+        () => {
+          this.simulateUnexpectedDisconnect(
+            'Simulated unexpected ESP32 disconnect during diagnostic_request'
+          );
+        },
+        5,
+        msgGeneration
+      );
       return;
     }
 
@@ -1331,28 +1546,32 @@ export class MockEsp32Transport implements DiagnosticTransport {
       const timeoutDelay = waiter
         ? Math.max(10, waiter.expiresAtMs - this.now() + 2)
         : msg.payload.timeoutMs;
-      this.scheduleTimer(() => {
-        // Send late diagnostic_response AFTER timeout has already fired and settled
-        const lateEnvelope: Esp32MessageByType<'diagnostic_response'> = {
-          protocolVersion: version,
-          type: 'diagnostic_response',
-          messageId: this.nextPeerMessageId('late'),
-          correlationId: msg.correlationId,
-          timestamp: this.nowIso(),
-          payload: {
-            requestId: msg.payload.requestId,
-            rawHex: '41 0C 0B B8',
-            rawBytes: [0x41, 0x0c, 0x0b, 0xb8],
-            ecuSourceAddress: '7E8',
-            durationMs: timeoutDelay + this.lateResponseDelayMs,
-            transportStatus: 'ok',
-            diagnosticStatus: 'ok',
-            dataQuality: 'valid',
-            protocolState: this.buildSimulatedProtocolState(),
-          },
-        };
-        this.deliverPeerEnvelopeToHost(lateEnvelope);
-      }, timeoutDelay + this.lateResponseDelayMs);
+      this.scheduleTimer(
+        () => {
+          // Send late diagnostic_response AFTER timeout has already fired and settled
+          const lateEnvelope: Esp32MessageByType<'diagnostic_response'> = {
+            protocolVersion: version,
+            type: 'diagnostic_response',
+            messageId: this.nextPeerMessageId('late'),
+            correlationId: msg.correlationId,
+            timestamp: this.nowIso(),
+            payload: {
+              requestId: msg.payload.requestId,
+              rawHex: '41 0C 0B B8',
+              rawBytes: [0x41, 0x0c, 0x0b, 0xb8],
+              ecuSourceAddress: '7E8',
+              durationMs: timeoutDelay + this.lateResponseDelayMs,
+              transportStatus: 'ok',
+              diagnosticStatus: 'ok',
+              dataQuality: 'valid',
+              protocolState: this.buildSimulatedProtocolState(),
+            },
+          };
+          this.deliverPeerEnvelopeToHost(lateEnvelope, msgGeneration);
+        },
+        timeoutDelay + this.lateResponseDelayMs,
+        msgGeneration
+      );
       return;
     }
 
@@ -1370,16 +1589,25 @@ export class MockEsp32Transport implements DiagnosticTransport {
           resolve();
         };
         signal?.addEventListener('abort', onAbort, { once: true });
-        this.scheduleTimer(() => {
-          signal?.removeEventListener('abort', onAbort);
-          resolve();
-        }, this.delayedResponseMs);
+        this.scheduleTimer(
+          () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          this.delayedResponseMs,
+          msgGeneration
+        );
       });
+    }
+
+    if (this.disposed || msgGeneration !== this.lifecycleGeneration) {
+      return;
     }
 
     const activeWaiter = this.pendingDiagnosticWaiter;
     if (
       !activeWaiter ||
+      activeWaiter.generation !== msgGeneration ||
       activeWaiter.wireRequestId !== msg.payload.requestId ||
       activeWaiter.abortController.signal.aborted
     ) {
@@ -1398,29 +1626,38 @@ export class MockEsp32Transport implements DiagnosticTransport {
         signal: activeWaiter.abortController.signal,
       });
     } catch (err) {
-      if (err instanceof AdapterError && err.code === 'CANCELLED') {
+      if (
+        this.disposed ||
+        msgGeneration !== this.lifecycleGeneration ||
+        (err instanceof AdapterError && err.code === 'CANCELLED')
+      ) {
         return;
       }
-      this.deliverPeerEnvelopeToHost({
-        protocolVersion: version,
-        type: 'error',
-        messageId: this.nextPeerMessageId('diag-err'),
-        correlationId: msg.correlationId,
-        timestamp: this.nowIso(),
-        payload: {
-          relatedMessageId: msg.messageId,
-          relatedType: 'diagnostic_request',
+      this.deliverPeerEnvelopeToHost(
+        {
+          protocolVersion: version,
+          type: 'error',
+          messageId: this.nextPeerMessageId('diag-err'),
+          correlationId: msg.correlationId,
+          timestamp: this.nowIso(),
+          payload: {
+            relatedMessageId: msg.messageId,
+            relatedType: 'diagnostic_request',
+          },
+          error: createEsp32ProtocolError(
+            'HARDWARE_COMMUNICATION_FAILURE',
+            err instanceof Error ? err.message : 'Backing simulator error.'
+          ),
         },
-        error: createEsp32ProtocolError(
-          'HARDWARE_COMMUNICATION_FAILURE',
-          err instanceof Error ? err.message : 'Backing simulator error.'
-        ),
-      });
+        msgGeneration
+      );
       return;
     }
 
     // Re-check waiter wasn't cancelled/expired while backing simulator waited
     if (
+      this.disposed ||
+      msgGeneration !== this.lifecycleGeneration ||
       this.pendingDiagnosticWaiter?.wireRequestId !== msg.payload.requestId ||
       activeWaiter.abortController.signal.aborted
     ) {
@@ -1514,7 +1751,8 @@ export class MockEsp32Transport implements DiagnosticTransport {
 
   private sendControlAndAwait<T extends Esp32ProtocolMessage>(
     envelope: Esp32ProtocolMessage,
-    expectedKind: PendingControlWaiter['expectedKind']
+    expectedKind: PendingControlWaiter['expectedKind'],
+    generation: number = this.lifecycleGeneration
   ): Promise<T> {
     const correlationId = envelope.correlationId;
     if (!correlationId) {
@@ -1529,6 +1767,7 @@ export class MockEsp32Transport implements DiagnosticTransport {
     return new Promise<T>((resolve, reject) => {
       this.pendingControlWaiters.set(correlationId, {
         correlationId,
+        generation,
         expectedKind,
         resolve: (msg) => resolve(msg as T),
         reject,
@@ -1548,12 +1787,37 @@ export class MockEsp32Transport implements DiagnosticTransport {
       );
     }
 
+    if (this.activeConnectAttempt) {
+      this.activeConnectAttempt.superseded = true;
+    }
+
     this.connectionEpoch += 1;
+    this.lifecycleGeneration += 1;
     const connectEpoch = this.connectionEpoch;
+    const connectGeneration = this.lifecycleGeneration;
+
+    const attempt: ActiveConnectAttempt = {
+      epoch: connectEpoch,
+      generation: connectGeneration,
+      cancelled: false,
+      superseded: false,
+    };
+    this.activeConnectAttempt = attempt;
+
+    this.stopExpirationScheduler();
     this.clearAllPendingTimers();
+    this.rejectWaitersBeforeGeneration(
+      connectGeneration,
+      new AdapterError(
+        'CONNECTION_FAILED',
+        'Mock ESP32 connection superseded by a newer connect() attempt.',
+        { category: 'transport', recoverable: true }
+      )
+    );
     this.hostDecoder.reset();
     this.peerDecoder.reset();
     this.session = this.createFreshSession();
+    this.connectedAt = undefined;
 
     this.setDetailedStage('connecting');
     this.setStatus('connecting');
@@ -1567,15 +1831,53 @@ export class MockEsp32Transport implements DiagnosticTransport {
         'Simulated Mock ESP32 transport connection failure: bridge link did not respond.',
         { category: 'transport', recoverable: true }
       );
-      this.setDetailedStage('error');
-      this.setStatus('error', err);
+      if (
+        this.activeConnectAttempt === attempt &&
+        this.lifecycleGeneration === connectGeneration &&
+        !attempt.cancelled &&
+        !attempt.superseded
+      ) {
+        this.activeConnectAttempt = null;
+        this.setDetailedStage('error');
+        this.setStatus('error', err);
+      }
       throw err;
     }
 
     this.startExpirationScheduler();
 
+    const assertAttemptActive = (): void => {
+      if (this.disposed) {
+        throw new AdapterError(
+          'DISCONNECTED_DURING_REQUEST',
+          'Mock ESP32 connection cancelled because transport was disposed.',
+          { category: 'transport', recoverable: false }
+        );
+      }
+      if (attempt.cancelled) {
+        throw new AdapterError(
+          'DISCONNECTED_DURING_REQUEST',
+          attempt.cancelReason ?? 'Mock ESP32 connection cancelled by disconnect().',
+          { category: 'transport', recoverable: true }
+        );
+      }
+      if (
+        attempt.superseded ||
+        this.activeConnectAttempt !== attempt ||
+        this.lifecycleGeneration !== connectGeneration ||
+        this.connectionEpoch !== connectEpoch
+      ) {
+        throw new AdapterError(
+          'CONNECTION_FAILED',
+          'Mock ESP32 connection superseded by a newer lifecycle operation.',
+          { category: 'transport', recoverable: true }
+        );
+      }
+    };
+
     try {
       // 1. Handshake & version negotiation (`hello` -> `hello_ack` + `protocol_version_supported`)
+      assertAttemptActive();
       this.setDetailedStage('handshaking');
       const helloEnvelope = this.session.createHello({
         clientName: this.clientName,
@@ -1587,16 +1889,10 @@ export class MockEsp32Transport implements DiagnosticTransport {
       });
       await this.sendControlAndAwait<Esp32MessageByType<'protocol_version_supported'>>(
         helloEnvelope,
-        'handshake'
+        'handshake',
+        connectGeneration
       );
-
-      if (connectEpoch !== this.connectionEpoch) {
-        throw new AdapterError(
-          'CONNECTION_FAILED',
-          'Mock ESP32 connection superseded during handshake.',
-          { category: 'transport', recoverable: true }
-        );
-      }
+      assertAttemptActive();
 
       // 2. Adapter info & capability discovery (`get_adapter_info` + `get_capabilities`)
       this.setDetailedStage('discovering_capabilities');
@@ -1606,8 +1902,10 @@ export class MockEsp32Transport implements DiagnosticTransport {
       });
       await this.sendControlAndAwait<Esp32MessageByType<'adapter_info'>>(
         infoEnvelope,
-        'adapter_info'
+        'adapter_info',
+        connectGeneration
       );
+      assertAttemptActive();
 
       const capsEnvelope = this.session.createGetCapabilitiesRequest({
         timeoutMs: this.controlTimeoutMs,
@@ -1615,8 +1913,10 @@ export class MockEsp32Transport implements DiagnosticTransport {
       });
       await this.sendControlAndAwait<Esp32MessageByType<'capabilities'>>(
         capsEnvelope,
-        'capabilities'
+        'capabilities',
+        connectGeneration
       );
+      assertAttemptActive();
 
       // 3. Link initialization (`connect` -> `connected`)
       const preferredProtocol = options?.protocol
@@ -1632,16 +1932,16 @@ export class MockEsp32Transport implements DiagnosticTransport {
       });
       await this.sendControlAndAwait<Esp32MessageByType<'connected'>>(
         connectEnvelope,
-        'connected'
+        'connected',
+        connectGeneration
       );
+      assertAttemptActive();
 
+      this.activeConnectAttempt = null;
       this.connectedAt = this.nowIso();
       this.setStatus('connected');
       return this.getMetadata();
     } catch (err) {
-      this.stopExpirationScheduler();
-      this.clearAllPendingTimers();
-      this.pendingControlWaiters.clear();
       const adapterErr =
         err instanceof AdapterError
           ? err
@@ -1650,6 +1950,38 @@ export class MockEsp32Transport implements DiagnosticTransport {
               err instanceof Error ? err.message : 'Mock ESP32 connection failed.',
               { category: 'transport', recoverable: true }
             );
+
+      // 1. Disposed while connecting: dispose() already finalized cleanup
+      if (this.disposed) {
+        throw adapterErr;
+      }
+
+      // 2. Intentional cancellation via disconnect(): preserve disconnecting/disconnected state
+      if (attempt.cancelled) {
+        throw new AdapterError(
+          'DISCONNECTED_DURING_REQUEST',
+          attempt.cancelReason ?? adapterErr.message,
+          { category: 'transport', recoverable: true }
+        );
+      }
+
+      // 3. Superseded by a newer connect() or lifecycle operation: do not touch newer state/timers
+      if (
+        attempt.superseded ||
+        this.activeConnectAttempt !== attempt ||
+        this.lifecycleGeneration !== connectGeneration ||
+        this.connectionEpoch !== connectEpoch
+      ) {
+        throw adapterErr;
+      }
+
+      // 4. Genuine connection failure in the active connection attempt
+      this.activeConnectAttempt = null;
+      this.stopExpirationScheduler();
+      this.clearAllPendingTimers();
+      this.rejectWaitersForGeneration(connectGeneration, adapterErr);
+      this.hostDecoder.reset();
+      this.peerDecoder.reset();
       this.setDetailedStage('error');
       this.setStatus('error', adapterErr);
       throw adapterErr;
@@ -1657,33 +1989,41 @@ export class MockEsp32Transport implements DiagnosticTransport {
   }
 
   public async disconnect(reason = 'Client requested disconnect'): Promise<void> {
-    if (this.status === 'disconnected') {
+    const cancellingInFlightConnect = this.activeConnectAttempt !== null;
+
+    if (this.status === 'disconnected' && !cancellingInFlightConnect) {
       this.stopExpirationScheduler();
       this.clearAllPendingTimers();
       this.setDetailedStage('disconnected');
       return;
     }
 
+    // Invalidate any active connection attempt synchronously before any await
+    if (this.activeConnectAttempt) {
+      this.activeConnectAttempt.cancelled = true;
+      this.activeConnectAttempt.cancelReason = reason;
+      this.activeConnectAttempt = null;
+    }
+
+    this.lifecycleGeneration += 1;
+    const disconnectGeneration = this.lifecycleGeneration;
+
     this.setDetailedStage('disconnecting');
     this.setStatus('disconnecting');
 
-    if (this.pendingDiagnosticWaiter) {
-      const waiter = this.pendingDiagnosticWaiter;
-      this.pendingDiagnosticWaiter = null;
-      waiter.cleanupSignal();
-      waiter.abortController.abort();
-      waiter.reject(
-        new AdapterError('DISCONNECTED_DURING_REQUEST', reason, {
-          category: 'transport',
-          recoverable: true,
-        })
-      );
-    }
+    // Reject any pending diagnostic/control operations from prior generations immediately
+    this.rejectWaitersBeforeGeneration(
+      disconnectGeneration,
+      new AdapterError('DISCONNECTED_DURING_REQUEST', reason, {
+        category: 'transport',
+        recoverable: true,
+      })
+    );
 
     if (
+      !cancellingInFlightConnect &&
       this.session.getNegotiatedProtocolVersion() &&
-      (this.session.getPhase() === 'connected' ||
-        this.session.getPhase() === 'handshake_complete')
+      this.session.getPhase() === 'connected'
     ) {
       try {
         const discEnvelope = this.session.createDisconnectRequest(reason, {
@@ -1692,29 +2032,49 @@ export class MockEsp32Transport implements DiagnosticTransport {
         });
         await this.sendControlAndAwait<Esp32MessageByType<'disconnected'>>(
           discEnvelope,
-          'disconnected'
+          'disconnected',
+          disconnectGeneration
         );
       } catch {
         // Best-effort protocol teardown; always complete local cleanup
       }
     }
 
+    // Abort cleanup if a newer connect() or dispose() took ownership while awaiting
+    if (this.disposed || this.lifecycleGeneration !== disconnectGeneration) {
+      return;
+    }
+
     this.stopExpirationScheduler();
     this.clearAllPendingTimers();
-    for (const [id, waiter] of this.pendingControlWaiters.entries()) {
-      this.pendingControlWaiters.delete(id);
-      waiter.reject(
-        new AdapterError('DISCONNECTED_DURING_REQUEST', reason, {
-          category: 'transport',
-          recoverable: true,
-        })
-      );
-    }
-    await this.backingTransport.disconnect(reason).catch(() => {});
+    this.rejectWaitersForGeneration(
+      disconnectGeneration,
+      new AdapterError('DISCONNECTED_DURING_REQUEST', reason, {
+        category: 'transport',
+        recoverable: true,
+      })
+    );
+
     this.session.handleTransportDisconnect(reason);
     this.hostDecoder.reset();
     this.peerDecoder.reset();
     this.connectedAt = undefined;
+
+    const cleanupPromise = this.backingTransport
+      .disconnect(reason)
+      .catch(() => {})
+      .finally(() => {
+        if (this.pendingBackingCleanup === cleanupPromise) {
+          this.pendingBackingCleanup = null;
+        }
+      });
+    this.pendingBackingCleanup = cleanupPromise;
+    await cleanupPromise;
+
+    if (this.disposed || this.lifecycleGeneration !== disconnectGeneration) {
+      return;
+    }
+
     this.setDetailedStage('disconnected');
     this.setStatus('disconnected');
   }
@@ -1726,6 +2086,12 @@ export class MockEsp32Transport implements DiagnosticTransport {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.activeConnectAttempt) {
+      this.activeConnectAttempt.cancelled = true;
+      this.activeConnectAttempt.cancelReason = 'MockEsp32Transport disposed.';
+      this.activeConnectAttempt = null;
+    }
+    this.lifecycleGeneration += 1;
     this.stopExpirationScheduler();
     this.clearAllPendingTimers();
 
@@ -1964,9 +2330,11 @@ export class MockEsp32Transport implements DiagnosticTransport {
 
       request.signal?.addEventListener('abort', onCallerAbort, { once: true });
 
+      const dispatchGeneration = this.lifecycleGeneration;
       this.pendingDiagnosticWaiter = {
         wireRequestId: envelope.payload.requestId,
         callerRequestId: request.requestId,
+        generation: dispatchGeneration,
         rawCommand: request.rawCommand,
         startedAtMs,
         expiresAtMs: startedAtMs + boundedTimeoutMs,

@@ -97,6 +97,8 @@ export interface Esp32ProtocolSessionOptions {
   controlTimeoutMs?: number;
   /** Optional explicit safety context override for incoming diagnostic_request checks. */
   safetyContext?: RequestSafetyContext;
+  /** Optional starting sequence counter to preserve unique correlation IDs across reconnects. */
+  initialSequence?: number;
 }
 
 export type Esp32IncomingDispatchResult =
@@ -289,6 +291,13 @@ export class Esp32ProtocolSession {
     }
     this.defaultControlTimeoutMs = timeout;
     this.explicitSafetyContext = options?.safetyContext;
+    if (options?.initialSequence !== undefined && Number.isFinite(options.initialSequence)) {
+      this.sequenceCounter = Math.max(0, Math.floor(options.initialSequence));
+    }
+  }
+
+  public getSequenceCounter(): number {
+    return this.sequenceCounter;
   }
 
   public getPhase(): Esp32SessionPhase {

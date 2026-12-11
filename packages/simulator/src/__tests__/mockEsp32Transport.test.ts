@@ -2,9 +2,11 @@ import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AdapterError,
+  ESP32_PROTOCOL_VERSION,
   isEsp32ProtocolPhysicallyVerified,
   isPhysicalProtocolVerified,
   validateIncomingEsp32DiagnosticRequest,
+  type Esp32MessageByType,
 } from '@kurumadiag/adapter-interface';
 import {
   decodeMode02TriggerDtc,
@@ -676,5 +678,406 @@ describe('MockEsp32Transport & MockEsp32Adapter (Milestone 3B.2)', () => {
     await useAppStore.getState().selectAdapterType('simulated_elm327');
     expect(useAppStore.getState().adapterType).toBe('simulated_elm327');
     expect(useAppStore.getState().lifecycleState).toBe('disconnected');
+  });
+
+  describe('Connection lifecycle race & cancellation safety (Milestone 3B.2.1)', () => {
+    it('cancels cleanly during handshake without overwriting disconnected with error or leaking timers', async () => {
+      vi.useFakeTimers();
+
+      const transport = new MockEsp32Transport({
+        vehicleProfile: corolla,
+        latencyMs: 10,
+        expirationCheckIntervalMs: 25,
+      });
+
+      const statusHistory: string[] = [];
+      transport.onEvent((ev) => {
+        if (ev.type === 'transport_status_changed') {
+          statusHistory.push(ev.status);
+        }
+      });
+
+      const connectPromise = transport.connect();
+      const caughtConnect = connectPromise.catch((err) => err);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.getDetailedStage()).toBe('handshaking');
+      expect(transport.hasActiveExpirationScheduler()).toBe(true);
+      expect(transport.getPendingTimerCount()).toBeGreaterThan(0);
+
+      const disconnectPromise = transport.disconnect('Cancelled during handshake');
+      await vi.advanceTimersByTimeAsync(50);
+
+      const [connectErr] = await Promise.all([caughtConnect, disconnectPromise]);
+      expect(connectErr).toBeInstanceOf(AdapterError);
+      expect((connectErr as AdapterError).code).toBe('DISCONNECTED_DURING_REQUEST');
+
+      // Advance well past any control timeout to verify late timers never overwrite state
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(transport.getStatus()).toBe('disconnected');
+      expect(transport.getDetailedStage()).toBe('disconnected');
+      expect(statusHistory).not.toContain('error');
+      expect(statusHistory[statusHistory.length - 1]).toBe('disconnected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(false);
+      expect(transport.getPendingTimerCount()).toBe(0);
+      expect(transport.getPendingControlWaiterCount()).toBe(0);
+      expect(transport.getProtocolSession().getPhase()).toBe('disconnected');
+      expect(vi.getTimerCount()).toBe(0);
+
+      transport.dispose();
+    });
+
+    it('cancels cleanly during adapter information discovery (get_adapter_info)', async () => {
+      vi.useFakeTimers();
+
+      const transport = new MockEsp32Transport({
+        vehicleProfile: corolla,
+        latencyMs: 10,
+        expirationCheckIntervalMs: 25,
+      });
+
+      const connectPromise = transport.connect();
+      const caughtConnect = connectPromise.catch((err) => err);
+
+      // t=3ms: hello (2ms) finished, get_adapter_info sent and awaiting reply (until t=4ms)
+      await vi.advanceTimersByTimeAsync(3);
+      expect(transport.getDetailedStage()).toBe('discovering_capabilities');
+      const traceTypes = transport.getWireTrace().map((e) => e.parsedType);
+      expect(traceTypes).toContain('protocol_version_supported');
+      expect(traceTypes).toContain('get_adapter_info');
+      expect(traceTypes).not.toContain('adapter_info');
+
+      const disconnectPromise = transport.disconnect('Cancelled during adapter_info');
+      await vi.advanceTimersByTimeAsync(50);
+
+      const [connectErr] = await Promise.all([caughtConnect, disconnectPromise]);
+      expect(connectErr).toBeInstanceOf(AdapterError);
+      expect((connectErr as AdapterError).code).toBe('DISCONNECTED_DURING_REQUEST');
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(transport.getStatus()).toBe('disconnected');
+      expect(transport.getDetailedStage()).toBe('disconnected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(false);
+      expect(transport.getPendingTimerCount()).toBe(0);
+      expect(transport.getPendingControlWaiterCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      transport.dispose();
+    });
+
+    it('cancels cleanly during capability discovery (get_capabilities)', async () => {
+      vi.useFakeTimers();
+
+      const transport = new MockEsp32Transport({
+        vehicleProfile: corolla,
+        latencyMs: 10,
+        expirationCheckIntervalMs: 25,
+      });
+
+      const connectPromise = transport.connect();
+      const caughtConnect = connectPromise.catch((err) => err);
+
+      // t=5ms: hello (2ms) + adapter_info (4ms) finished, get_capabilities awaiting reply (until t=6ms)
+      await vi.advanceTimersByTimeAsync(5);
+      const traceTypes = transport.getWireTrace().map((e) => e.parsedType);
+      expect(traceTypes).toContain('adapter_info');
+      expect(traceTypes).toContain('get_capabilities');
+      expect(traceTypes).not.toContain('capabilities');
+
+      const disconnectPromise = transport.disconnect('Cancelled during capabilities');
+      await vi.advanceTimersByTimeAsync(50);
+
+      const [connectErr] = await Promise.all([caughtConnect, disconnectPromise]);
+      expect(connectErr).toBeInstanceOf(AdapterError);
+      expect((connectErr as AdapterError).code).toBe('DISCONNECTED_DURING_REQUEST');
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(transport.getStatus()).toBe('disconnected');
+      expect(transport.getDetailedStage()).toBe('disconnected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(false);
+      expect(transport.getPendingTimerCount()).toBe(0);
+      expect(transport.getPendingControlWaiterCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      transport.dispose();
+    });
+
+    it('cancels cleanly during link initialization (connect -> connected) while backing simulator is connecting', async () => {
+      vi.useFakeTimers();
+
+      const transport = new MockEsp32Transport({
+        vehicleProfile: corolla,
+        latencyMs: 25, // backingTransport.connect takes 50ms
+        expirationCheckIntervalMs: 25,
+      });
+
+      const connectPromise = transport.connect();
+      const caughtConnect = connectPromise.catch((err) => err);
+
+      // t=10ms: hello (2ms), adapter_info (4ms), capabilities (6ms), peer connect started at 8ms (resolves at 58ms)
+      await vi.advanceTimersByTimeAsync(10);
+      const traceBefore = transport.getWireTrace().map((e) => e.parsedType);
+      expect(traceBefore).toContain('capabilities');
+      expect(traceBefore).toContain('connect');
+      expect(traceBefore).not.toContain('connected');
+
+      const disconnectPromise = transport.disconnect('Cancelled during link initialization');
+      await vi.advanceTimersByTimeAsync(100);
+
+      const [connectErr] = await Promise.all([caughtConnect, disconnectPromise]);
+      expect(connectErr).toBeInstanceOf(AdapterError);
+      expect((connectErr as AdapterError).code).toBe('DISCONNECTED_DURING_REQUEST');
+
+      // Stale `connected` envelope must never be delivered after cancellation
+      const traceAfter = transport.getWireTrace().map((e) => e.parsedType);
+      expect(traceAfter).not.toContain('connected');
+
+      expect(transport.getStatus()).toBe('disconnected');
+      expect(transport.getDetailedStage()).toBe('disconnected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(false);
+      expect(transport.getPendingTimerCount()).toBe(0);
+      expect(transport.getPendingControlWaiterCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      transport.dispose();
+    });
+
+    it('reconnects immediately after cancelling an in-progress connection and increments epoch cleanly', async () => {
+      vi.useFakeTimers();
+
+      const transport = new MockEsp32Transport({
+        vehicleProfile: corolla,
+        latencyMs: 20,
+        expirationCheckIntervalMs: 25,
+      });
+
+      // Case A: start connect #1, cancel via disconnect(), immediately start connect #2 without awaiting disconnect()
+      const c1 = transport.connect().catch((err) => err);
+      await vi.advanceTimersByTimeAsync(3);
+      const d1 = transport.disconnect('Immediate reconnect test');
+      const c2 = transport.connect();
+
+      await vi.advanceTimersByTimeAsync(100);
+      const [err1, , meta2] = await Promise.all([c1, d1, c2]);
+
+      expect(err1).toBeInstanceOf(AdapterError);
+      expect((err1 as AdapterError).code).toBe('DISCONNECTED_DURING_REQUEST');
+      expect(meta2.connectionEpoch).toBe(2);
+      expect(transport.getStatus()).toBe('connected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(true);
+
+      // Verify diagnostic requests work normally on epoch 2
+      const diagPromise = transport.send({
+        requestId: 'epoch2-rpm',
+        mode: '01',
+        pid: '0C',
+        rawCommand: '01 0C',
+        timeoutMs: 1000,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      const diagRes = await diagPromise;
+      expect(diagRes.transportSuccess).toBe(true);
+      expect(diagRes.rawResponse).toMatch(/^41 0C/);
+
+      // Case B: superseding an active connect() directly never clears the newer attempt's operations
+      const discP = transport.disconnect();
+      await vi.advanceTimersByTimeAsync(50);
+      await discP;
+
+      const c3 = transport.connect().catch((err) => err);
+      await vi.advanceTimersByTimeAsync(3);
+      const c4 = transport.connect();
+      await vi.advanceTimersByTimeAsync(100);
+
+      const [err3, meta4] = await Promise.all([c3, c4]);
+      expect(err3).toBeInstanceOf(AdapterError);
+      expect((err3 as AdapterError).code).toBe('CONNECTION_FAILED');
+      expect(meta4.connectionEpoch).toBe(4);
+      expect(transport.getStatus()).toBe('connected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(true);
+
+      const finalDisc = transport.disconnect();
+      await vi.advanceTimersByTimeAsync(50);
+      await finalDisc;
+      expect(transport.hasActiveExpirationScheduler()).toBe(false);
+      expect(transport.getPendingTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      transport.dispose();
+    });
+
+    it('rejects late handshake responses after cancellation and isolates subsequent connections', async () => {
+      vi.useFakeTimers();
+
+      const transport = new MockEsp32Transport({
+        vehicleProfile: corolla,
+        latencyMs: 10,
+        expirationCheckIntervalMs: 25,
+      });
+
+      const c1 = transport.connect().catch((err) => err);
+      await vi.advanceTimersByTimeAsync(1);
+
+      const firstHello = transport
+        .getWireTrace()
+        .find((entry) => entry.direction === 'host_to_esp32' && entry.parsedType === 'hello');
+      expect(firstHello?.correlationId).toBeDefined();
+      const cancelledHelloCorrelationId = firstHello!.correlationId!;
+
+      const d1 = transport.disconnect('Cancel before handshake completes');
+      await vi.advanceTimersByTimeAsync(30);
+      await Promise.all([c1, d1]);
+      expect(transport.getStatus()).toBe('disconnected');
+
+      // Inject late hello_ack + protocol_version_supported from cancelled attempt while disconnected
+      const lateAck: Esp32MessageByType<'hello_ack'> = {
+        protocolVersion: ESP32_PROTOCOL_VERSION,
+        type: 'hello_ack',
+        messageId: 'late-ack-1',
+        correlationId: cancelledHelloCorrelationId,
+        timestamp: new Date().toISOString(),
+        payload: {
+          adapterId: 'mock-esp32-bridge-sim',
+          adapterName: 'KurumaDiag Mock ESP32 Bridge (Simulated)',
+          adapterKind: 'simulated',
+          firmwareVersion: 'MOCK-ESP32-1.0.0',
+          negotiatedProtocolVersion: ESP32_PROTOCOL_VERSION,
+          supportedProtocolVersions: [ESP32_PROTOCOL_VERSION],
+          maxMessageBytes: 16384,
+        },
+      };
+      const lateVersionOk: Esp32MessageByType<'protocol_version_supported'> = {
+        protocolVersion: ESP32_PROTOCOL_VERSION,
+        type: 'protocol_version_supported',
+        messageId: 'late-ver-1',
+        correlationId: cancelledHelloCorrelationId,
+        timestamp: new Date().toISOString(),
+        payload: {
+          selectedVersion: ESP32_PROTOCOL_VERSION,
+          supportedVersions: [ESP32_PROTOCOL_VERSION],
+        },
+      };
+
+      transport.simulateLatePeerFrame(lateAck);
+      transport.simulateLatePeerFrame(lateVersionOk);
+      expect(transport.getStatus()).toBe('disconnected');
+      expect(transport.getLateResponsesRejected()).toBeGreaterThanOrEqual(2);
+
+      // Start fresh connection attempt #2 and inject the stale attempt #1 handshake replies mid-handshake
+      const c2 = transport.connect();
+      await vi.advanceTimersByTimeAsync(1);
+      transport.simulateLatePeerFrame(lateAck);
+      transport.simulateLatePeerFrame(lateVersionOk);
+
+      await vi.advanceTimersByTimeAsync(60);
+      const meta2 = await c2;
+      expect(meta2.connectionEpoch).toBe(2);
+      expect(transport.getStatus()).toBe('connected');
+      expect(transport.getLateResponsesRejected()).toBeGreaterThanOrEqual(4);
+
+      const disc2 = transport.disconnect();
+      await vi.advanceTimersByTimeAsync(40);
+      await disc2;
+      expect(transport.getStatus()).toBe('disconnected');
+      expect(vi.getTimerCount()).toBe(0);
+
+      transport.dispose();
+    });
+
+    it('handles repeated connect/disconnect cycles without leaked schedulers or timers', async () => {
+      vi.useFakeTimers();
+
+      const transport = new MockEsp32Transport({
+        vehicleProfile: corolla,
+        latencyMs: 10,
+        expirationCheckIntervalMs: 20,
+      });
+
+      const cancelOffsetsMs = [0, 1, 3, 5, 10];
+      for (let i = 0; i < cancelOffsetsMs.length; i += 1) {
+        const c = transport.connect().catch((err) => err);
+        if (cancelOffsetsMs[i] > 0) {
+          await vi.advanceTimersByTimeAsync(cancelOffsetsMs[i]);
+        }
+        const d = transport.disconnect(`Cancel cycle ${i + 1}`);
+        // Duplicate disconnect call while disconnecting must remain safe
+        const dDup = transport.disconnect(`Duplicate disconnect ${i + 1}`);
+        await vi.advanceTimersByTimeAsync(60);
+        const [err] = await Promise.all([c, d, dDup]);
+        expect(err).toBeInstanceOf(AdapterError);
+        expect((err as AdapterError).code).toBe('DISCONNECTED_DURING_REQUEST');
+        expect(transport.getStatus()).toBe('disconnected');
+        expect(transport.getDetailedStage()).toBe('disconnected');
+        expect(transport.hasActiveExpirationScheduler()).toBe(false);
+        expect(transport.getPendingTimerCount()).toBe(0);
+        expect(transport.getPendingControlWaiterCount()).toBe(0);
+      }
+
+      // Final full connect + disconnect cycle succeeds cleanly
+      const finalConn = transport.connect();
+      await vi.advanceTimersByTimeAsync(60);
+      const meta = await finalConn;
+      expect(meta.connectionEpoch).toBe(cancelOffsetsMs.length + 1);
+      expect(transport.getStatus()).toBe('connected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(true);
+
+      const finalDisc = transport.disconnect();
+      await vi.advanceTimersByTimeAsync(40);
+      await finalDisc;
+      expect(transport.getStatus()).toBe('disconnected');
+      expect(transport.hasActiveExpirationScheduler()).toBe(false);
+      expect(transport.getPendingTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      transport.dispose();
+    });
+
+    it('keeps MockEsp32Adapter final lifecycle state disconnected after cancelling mid-initialization', async () => {
+      vi.useFakeTimers();
+
+      const adapter = new MockEsp32Adapter({
+        vehicleProfile: corolla,
+        latencyMs: 15,
+        expirationCheckIntervalMs: 25,
+      });
+
+      const lifecycleStates: string[] = [];
+      adapter.onLifecycleChange((state) => lifecycleStates.push(state));
+
+      const connectP = adapter.connect().catch((err) => err);
+      await vi.advanceTimersByTimeAsync(3);
+
+      const disconnectP = adapter.disconnect('User cancelled connection');
+      await vi.advanceTimersByTimeAsync(80);
+
+      const [connectErr] = await Promise.all([connectP, disconnectP]);
+      expect(connectErr).toBeInstanceOf(AdapterError);
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(adapter.getLifecycleState()).toBe('disconnected');
+      expect(adapter.getStatus()).toBe('disconnected');
+      expect(adapter.getMockEsp32Transport().getStatus()).toBe('disconnected');
+      expect(adapter.getMockEsp32Transport().getDetailedStage()).toBe('disconnected');
+      expect(lifecycleStates[lifecycleStates.length - 1]).toBe('disconnected');
+      expect(lifecycleStates).not.toContain('error');
+      expect(adapter.getMockEsp32Transport().hasActiveExpirationScheduler()).toBe(false);
+      expect(adapter.getMockEsp32Transport().getPendingTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Subsequent connect reaches ready cleanly
+      const reconnectP = adapter.connect();
+      await vi.advanceTimersByTimeAsync(80);
+      await reconnectP;
+      expect(adapter.getLifecycleState()).toBe('ready');
+      expect(adapter.getMockEsp32Transport().getMetadata().connectionEpoch).toBe(2);
+
+      const discP = adapter.disconnect();
+      await vi.advanceTimersByTimeAsync(50);
+      await discP;
+      expect(adapter.getLifecycleState()).toBe('disconnected');
+      expect(vi.getTimerCount()).toBe(0);
+
+      adapter.dispose();
+    });
   });
 });
