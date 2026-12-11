@@ -426,6 +426,8 @@ When ESP32 firmware is implemented in a future milestone, it must:
 4. Preserve raw ECU bytes verbatim without decoding or substituting catalog values.
 5. Report `transceiverPresent`, `canSupported`, `klineHardwareAvailable`, and `electricalProtectionDeclared` honestly.
 
+For the full Milestone 3B.3 hardware architecture, MCU/transceiver evaluation, automotive power protection, 17-module ESP-IDF firmware design, and connectivity analysis, see [`docs/esp32-firmware-and-hardware-architecture.md`](./esp32-firmware-and-hardware-architecture.md).
+
 ---
 
 ## 12. Compatibility & Testing Status
