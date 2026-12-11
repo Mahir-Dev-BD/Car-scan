@@ -80,10 +80,11 @@ The transport contract is designed to accommodate future Web Serial, Web Bluetoo
 - **Simulated & unit-tested**: Transport lifecycle transitions, serialized FIFO request queueing, cancellation, timeouts, disconnect-while-pending, unexpected disconnect recovery, protocol identification probes (including unknown/unsupported states), safety command allowlist enforcement, ESP32 communication protocol v1.0.0 schemas/framing/session correlation contracts, software-only `MockEsp32Transport` protocol flow and failure scenarios, raw-hex OBD-II decoders, IndexedDB persistence, and simulator scenarios.
 - **Not implemented or tested**: Any physical OBD-II adapter, ESP32 firmware, TWAI/CAN transceiver, K-Line hardware, browser Web Serial/WebSocket/Web Bluetooth I/O, or real vehicle ECU communication.
 
-## ESP32 Communication Protocol & Hardware Architecture (Milestones 3B.1 – 3B.3)
+## Hardware & Adapter Architecture Documentation (Milestones 3B.1 – 3C.1)
 
+- [`docs/commercial-adapter-architecture.md`](./docs/commercial-adapter-architecture.md) — Milestone 3C.1 commercial OBD-II adapter evaluation (ELM327, STN, OBDLink, vLinker, USB, J2534/Pro, OEM), vendor-independent `DiagnosticTransport` integration design, multi-ECU full-system diagnostic architecture, PWA connectivity analysis, and Phase 1–6 roadmap (architecture & research only; no physical drivers implemented).
 - [`docs/esp32-communication-protocol.md`](./docs/esp32-communication-protocol.md) — Versioned ESP32 JSON communication protocol specification (`packages/adapter-interface/src/esp32/`) and software-only `MockEsp32Transport` / `MockEsp32Adapter` bridge (`packages/simulator/src/MockEsp32Transport.ts`). You can switch between `Simulated ELM327 Adapter` and `Mock ESP32 Bridge Adapter (Simulated)` in the Dashboard or Diagnostics pages.
-- [`docs/esp32-firmware-and-hardware-architecture.md`](./docs/esp32-firmware-and-hardware-architecture.md) — Milestone 3B.3 ESP32 hardware selection, CAN/K-Line physical-layer & automotive power specifications, 17-module ESP-IDF firmware architecture, safety policy enforcement, connectivity constraints, and rough prototype budget (architecture specification only; no firmware or hardware drivers implemented).
+- [`docs/esp32-firmware-and-hardware-architecture.md`](./docs/esp32-firmware-and-hardware-architecture.md) — Historical Milestone 3B.3 ESP32 hardware and firmware architecture specification (preserved for reference; no firmware or hardware drivers implemented).
 
 ## Prerequisites & Package Manager
 
